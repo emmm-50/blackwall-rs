@@ -1,0 +1,14 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "Rust port of a WebGL 2 wallpaper using wgpu, Media Foundation and WASAPI. Original artwork by its respective creators. Assets supplied separately.",
+	"file" : "blackwall-rs.exe",
+	"general" :
+	{
+		"supportsaudioprocessing" : false
+	},
+	"preview" : "preview.jpg",
+	"tags" : [ "Cyberpunk" ],
+	"title" : "Antigravity · Gemini Ti-22 — Blackwall [Rust Native]",
+	"type" : "application",
+	"version" : 1
+}

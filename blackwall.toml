@@ -1,0 +1,39 @@
+# Antigravity · Gemini Ti-22 — Blackwall Rust Native Wallpaper Config
+# Runtime parameters reload every 0.5s. Restart after changing asset paths.
+
+# Path to media assets (relative to exe or absolute)
+video_path = "bg_4k.webm"
+mask_path = "vfx_masks.png"
+
+# 3-Tier Smart Frame Rate (hot-reloads within 0.5s on save!)
+# - Desktop focused:       fps_cap (180Hz silky smooth parallax & VFX)
+# - Normal window focused: fps_background (30fps whisper-quiet)
+# - Fullscreen game/video: pause decoding and rendering, keep the last frame
+fps_cap = 180
+fps_background = 30
+pause_on_fullscreen = true
+pause_on_maximized = false
+auto_pause_when_covered = false
+
+# Master VFX & optical shader parameters (matches original project.json defaults)
+vfx_master = true
+abyss_darkness = 46          # 0..100
+contrast_punch = 55          # 0..100
+motion_turbulence = 0        # 0..100 (0 skips extra FBO passes)
+rogue_ai_arc = true
+blackwall_scan = 60          # 0..100
+server_leds = 60             # 0..100
+
+# Audio reactivity (native Windows WASAPI loopback — no browser needed)
+audio_reactive = true
+audio_sensitivity = 65       # 0..150
+
+# Sandevistan 5-second inverted slow-mo Easter egg
+sandevistan_mode = false
+sandevistan_threshold = 55   # 10..100
+
+# Unified 3D Parallax & camera
+parallax_amount = 42         # 0..100
+idle_breath = true
+mouse_sensitivity = 70       # 0..100
+smoothing = 7                # 2..30

@@ -1,0 +1,17 @@
+/target/
+/dist/
+/.cargo/config.toml
+/.cargo/config
+/.idea/
+/.vscode/
+.env
+.env.*
+*.exe
+*.dll
+*.pdb
+*.log
+*.webm
+*.mp4
+*.jpg
+*.png
+*.gif
