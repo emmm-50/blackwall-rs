@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Blackwall
+Name[zh_CN]=Blackwall 动态壁纸
+Comment=Start the X11 animated wallpaper
+Comment[zh_CN]=启动 X11 动态壁纸
+Exec=systemctl --user start blackwall-rs.service
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Graphics;
+Actions=Restart;Stop;
+
+[Desktop Action Restart]
+Name=Restart wallpaper
+Name[zh_CN]=重启壁纸
+Exec=systemctl --user restart blackwall-rs.service
+
+[Desktop Action Stop]
+Name=Stop wallpaper
+Name[zh_CN]=停止壁纸
+Exec=systemctl --user stop blackwall-rs.service

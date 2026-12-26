@@ -1,55 +1,10 @@
 use std::fs::File;
-use std::num::NonZeroIsize;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
-use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
-    WindowsDisplayHandle,
-};
-use windows::Win32::Foundation::HWND;
 
 use crate::config::AppConfig;
 use crate::video::{VideoFrame, VideoShared};
-
-pub struct Win32SurfaceTarget {
-    hwnd: isize,
-}
-
-impl Win32SurfaceTarget {
-    pub fn new(hwnd: HWND) -> Self {
-        Self {
-            hwnd: hwnd.0 as isize,
-        }
-    }
-}
-
-unsafe impl Send for Win32SurfaceTarget {}
-unsafe impl Sync for Win32SurfaceTarget {}
-
-impl HasWindowHandle for Win32SurfaceTarget {
-    fn window_handle(
-        &self,
-    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
-        let nz = NonZeroIsize::new(self.hwnd).expect("Non-null HWND required");
-        let mut handle = Win32WindowHandle::new(nz);
-        let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
-        handle.hinstance = module.ok().and_then(|m| NonZeroIsize::new(m.0 as isize));
-        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
-    }
-}
-
-impl HasDisplayHandle for Win32SurfaceTarget {
-    fn display_handle(
-        &self,
-    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
-        Ok(unsafe {
-            raw_window_handle::DisplayHandle::borrow_raw(RawDisplayHandle::Windows(
-                WindowsDisplayHandle::new(),
-            ))
-        })
-    }
-}
 
 const MOT_W: u32 = 480;
 const MOT_H: u32 = 270;
@@ -99,6 +54,36 @@ struct MainUniforms {
     _pad1: f32,
 
     wave_bins: [[f32; 4]; 8],
+    dust: [[f32; 4]; 16],
+    dust_rows: [[u32; 4]; 8],
+}
+
+// Each mote covers just a few pixels. Compute its motion once per frame and
+// index its vertical extent so most fragments can skip all distance tests.
+fn dust_particles(time: f32) -> ([[f32; 4]; 16], [[u32; 4]; 8]) {
+    fn hash11(x: f32) -> f32 {
+        let p = (x * 0.1031).fract();
+        let p = p * (p + 33.33);
+        (p * (p + p)).fract()
+    }
+
+    let mut rows = [[0u32; 4]; 8];
+    let particles = std::array::from_fn(|i| {
+        let f = i as f32;
+        let x = (hash11(f * 13.7 + 1.1) + time * (0.008 + hash11(f * 3.1) * 0.012)).fract();
+        let y = (hash11(f * 29.3 + 4.7) + time * (0.003 + hash11(f * 7.9) * 0.006)).fract();
+        let size = 0.0010 + hash11(f * 5.3) * 0.0014;
+        let twinkle = 0.45 + 0.55 * (time * (1.2 + hash11(f * 9.1) * 2.0) + f * 2.1).sin();
+        if x >= 0.22 {
+            let lo = ((y - size) * 32.0) as usize;
+            let hi = (((y + size) * 32.0) as usize).min(31);
+            for row in lo..=hi {
+                rows[row / 4][row % 4] |= 1 << i;
+            }
+        }
+        [x, y, size, twinkle]
+    });
+    (particles, rows)
 }
 
 struct VideoTextures {
@@ -220,7 +205,12 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, mask_path: &Path) -> Self {
+    pub fn new(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        mask_path: &Path,
+    ) -> Self {
         let width = width.max(1);
         let height = height.max(1);
 
@@ -230,7 +220,6 @@ impl Renderer {
             ..Default::default()
         });
 
-        let target = Box::new(Win32SurfaceTarget::new(hwnd));
         let surface = instance
             .create_surface(target)
             .expect("Failed to create wgpu surface");
@@ -459,7 +448,7 @@ impl Renderer {
             self.main_bg = main_bg;
         }
 
-        let (y_data, uv_data) = frame.nv12.split_at((frame.width * frame.height) as usize);
+        let [(y_data, y_stride), (uv_data, uv_stride)] = frame.planes();
         // Upload Y plane (R8Unorm)
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -471,7 +460,7 @@ impl Renderer {
             y_data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(frame.width),
+                bytes_per_row: Some(y_stride),
                 rows_per_image: Some(frame.height),
             },
             wgpu::Extent3d {
@@ -492,7 +481,7 @@ impl Renderer {
             uv_data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(frame.width), // width/2 * 2 bytes
+                bytes_per_row: Some(uv_stride),
                 rows_per_image: Some(frame.height / 2),
             },
             wgpu::Extent3d {
@@ -749,6 +738,7 @@ impl Renderer {
             ];
         }
 
+        let (dust, dust_rows) = dust_particles(t);
         let main_u = MainUniforms {
             res: [self.surface_cfg.width as f32, self.surface_cfg.height as f32],
             mouse: [self.sim.sm_mx, self.sim.sm_my],
@@ -772,6 +762,8 @@ impl Renderer {
             _pad0: 0.0,
             _pad1: 0.0,
             wave_bins: packed_waves,
+            dust,
+            dust_rows,
         };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_u));
@@ -1000,7 +992,10 @@ fn load_mask_texture(
     queue: &wgpu::Queue,
     path: &Path,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let (w, h, rgba) = load_png_rgba(path).unwrap_or_else(|| (1, 1, vec![0, 0, 0, 255]));
+    let (w, h, rgba) = load_png_rgba(path).unwrap_or_else(|| {
+        eprintln!("Cannot load mask {}. Using a blank mask.", path.display());
+        (1, 1, vec![0, 0, 0, 255])
+    });
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vfx_mask_tex"),
         size: wgpu::Extent3d {

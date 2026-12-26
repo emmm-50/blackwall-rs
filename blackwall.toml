@@ -24,7 +24,7 @@ rogue_ai_arc = true
 blackwall_scan = 60          # 0..100
 server_leds = 60             # 0..100
 
-# Audio reactivity (native Windows WASAPI loopback — no browser needed)
+# Audio reactivity (Windows WASAPI loopback or Linux PulseAudio output monitor)
 audio_reactive = true
 audio_sensitivity = 65       # 0..150
 

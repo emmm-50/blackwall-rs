@@ -1,0 +1,11 @@
+[Unit]
+Description=Blackwall animated wallpaper (X11)
+PartOf=graphical-session.target
+ConditionEnvironment=XDG_SESSION_TYPE=x11
+
+[Service]
+Type=exec
+ExecStart=%h/.local/share/blackwall-rs/blackwall-rs --standalone
+
+[Install]
+WantedBy=graphical-session.target

@@ -152,6 +152,8 @@ struct MainUniforms {
 
     // 32 wave bins packed into 8 vec4s for 16-byte WGSL uniform alignment
     wave_bins: array<vec4<f32>, 8>,
+    dust: array<vec4<f32>, 16>,
+    dust_rows: array<vec4<u32>, 8>,
 };
 
 @group(0) @binding(0) var main_y_tex: texture_2d<f32>;
@@ -241,23 +243,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex_uv = vec2<f32>(uv.x, 1.0 - uv.y);
 
     let mask = textureSampleLevel(main_mask_tex, main_samp, tex_uv, 0.0);
-    let mot_sample = textureSampleLevel(main_motion_tex, main_samp, tex_uv, 0.0).rg;
-    let mom_fluid = mot_sample.r;
-    let mom_sharp = mot_sample.g;
-
     // ------------------------------------------------------------------
     // 1. BASE SAMPLE + SUBTLE MOTION-DRIVEN BLACKWALL DATA TURBULENCE
     // ------------------------------------------------------------------
-    let turb_strength = u.vfx_master * u.turbulence * mask.a;
-    let live_mom = smoothstep(0.07, 0.72, mom_fluid) * turb_strength;
-
-    let band_y = floor(tex_uv.y * 270.0);
-    let t_quant = floor(u.time * 18.0);
-    let band_rand = hash21(vec2<f32>(band_y, t_quant));
-    let fine_rand = hash21(vec2<f32>(floor(tex_uv.x * 240.0), band_y + t_quant * 7.0));
-
-    let glitch_gate = smoothstep(0.76, 0.97, band_rand) * live_mom;
-    let micro_shift = (band_rand - 0.5) * 0.0042 * glitch_gate * (1.0 + u.audio_bass * 0.65);
+    var live_mom = 0.0;
+    var mom_sharp = 0.0;
+    if (u.vfx_master > 0.5 && u.turbulence > 0.0) {
+        let mot = textureSampleLevel(main_motion_tex, main_samp, tex_uv, 0.0).rg;
+        live_mom = smoothstep(0.07, 0.72, mot.r) * u.turbulence * mask.a;
+        mom_sharp = mot.g;
+    }
 
     var final_uv = tex_uv;
     if (mask.r > 0.05 && u.vfx_master > 0.5 && u.blackwall_scan > 0.01) {
@@ -271,6 +266,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = sample_nv12(main_y_tex, main_uv_tex, main_samp, final_uv, u.uv_scale);
 
     if (live_mom > 0.004) {
+        let band_y = floor(tex_uv.y * 270.0);
+        let t_quant = floor(u.time * 18.0);
+        let band_rand = hash21(vec2<f32>(band_y, t_quant));
+        let fine_rand = hash21(vec2<f32>(floor(tex_uv.x * 240.0), band_y + t_quant * 7.0));
+        let glitch_gate = smoothstep(0.76, 0.97, band_rand) * live_mom;
+        let micro_shift = (band_rand - 0.5) * 0.0042 * glitch_gate * (1.0 + u.audio_bass * 0.65);
         let r_uv = vec2<f32>(clamp(final_uv.x + micro_shift + 0.0012 * live_mom, 0.001, 0.999), final_uv.y);
         let b_uv = vec2<f32>(clamp(final_uv.x - micro_shift * 0.6, 0.001, 0.999), final_uv.y);
         let r_split = sample_nv12(main_y_tex, main_uv_tex, main_samp, r_uv, u.uv_scale).r;
@@ -416,18 +417,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // ------------------------------------------------------------------
     if (u.vfx_master > 0.5) {
         var dust_accum = 0.0;
-        for (var i = 0; i < 16; i = i + 1) {
-            let fi = f32(i);
-            let sp = vec2<f32>(
-                fract(hash11(fi * 13.7 + 1.1) + u.time * (0.008 + hash11(fi * 3.1) * 0.012)),
-                fract(hash11(fi * 29.3 + 4.7) + u.time * (0.003 + hash11(fi * 7.9) * 0.006)),
-            );
-            if (sp.x < 0.22) { continue; }
-            let delta = (tex_uv - sp) * vec2<f32>(16.0 / 9.0, 1.0);
-            let dist = length(delta);
-            let sz = 0.0010 + hash11(fi * 5.3) * 0.0014;
-            let tw = 0.45 + 0.55 * sin(u.time * (1.2 + hash11(fi * 9.1) * 2.0) + fi * 2.1);
-            dust_accum = dust_accum + smoothstep(sz, 0.0, dist) * tw * 0.22;
+        let row = min(u32(tex_uv.y * 32.0), 31u);
+        var hits = u.dust_rows[row / 4u][row % 4u];
+        while (hits != 0u) {
+            let mote = u.dust[firstTrailingBit(hits)];
+            hits = hits & (hits - 1u);
+            let delta = (tex_uv - mote.xy) * vec2<f32>(16.0 / 9.0, 1.0);
+            dust_accum += smoothstep(mote.z, 0.0, length(delta)) * mote.w * 0.22;
         }
         col = col + vec3<f32>(0.84, 0.90, 1.0) * dust_accum * (0.65 + 0.35 * u.audio_mid);
     }

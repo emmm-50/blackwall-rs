@@ -110,21 +110,30 @@ impl ConfigWatcher {
 }
 
 pub fn resolve_asset(base_dir: &Path, rel_or_abs: &str) -> PathBuf {
-    let p = PathBuf::from(rel_or_abs);
-    if p.is_absolute() && p.exists() {
-        return p;
-    }
-    let candidate = base_dir.join(&p);
-    if candidate.exists() {
+    let candidate = base_dir.join(rel_or_abs);
+    if Path::new(rel_or_abs).is_absolute() || candidate.exists() {
         return candidate;
     }
-    // Fallback: original Wallpaper Engine workshop directory
-    let workshop_fallback = PathBuf::from(
-        r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960\3857647544",
-    )
-    .join(&p);
-    if workshop_fallback.exists() {
-        return workshop_fallback;
-    }
-    candidate
+    #[cfg(windows)]
+    let libraries = vec![PathBuf::from(r"C:\Program Files (x86)\Steam")];
+    #[cfg(target_os = "linux")]
+    let libraries = {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return candidate;
+        };
+        vec![
+            home.join(".local/share/Steam"),
+            home.join(".steam/steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        ]
+    };
+    libraries
+        .into_iter()
+        .map(|library| {
+            library
+                .join("steamapps/workshop/content/431960/3857647544")
+                .join(rel_or_abs)
+        })
+        .find(|path| path.is_file())
+        .unwrap_or(candidate)
 }

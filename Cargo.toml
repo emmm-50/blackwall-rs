@@ -3,7 +3,7 @@ name = "blackwall-rs"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Native Windows port of a WebGL 2 wallpaper using Rust, wgpu and Media Foundation"
+description = "Native Windows and Linux port of a WebGL 2 wallpaper using Rust and wgpu"
 repository = "https://github.com/emmm-50/blackwall-rs"
 
 [dependencies]
@@ -15,7 +15,13 @@ png = "0.17"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
-[dependencies.windows]
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = { version = "8", default-features = false, features = ["format", "software-scaling"] }
+libpulse-binding = "2"
+libpulse-simple-binding = "2"
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "randr", "shape"] }
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
