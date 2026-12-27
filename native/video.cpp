@@ -1,0 +1,238 @@
+// Optional FFmpeg bridge for Windows. All AV* objects stay inside this DLL.
+#include "video.h"
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <memory>
+#include <utility>
+
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext_d3d12va.h>
+}
+
+using Microsoft::WRL::ComPtr;
+
+struct BwDecoder {
+    AVFormatContext* input = nullptr;
+    AVCodecContext* codec = nullptr;
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    AVFrame* cpu = av_frame_alloc();
+    int stream = -1;
+    double fps = 0;
+    double next_pts = 0;
+    bool have_frames = false;
+    AVPixelFormat format = AV_PIX_FMT_NONE;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t serial = 0;
+#ifdef BW_VULKAN
+    BwVkTransfer* vk = nullptr;
+#endif
+
+    ~BwDecoder() {
+#ifdef BW_VULKAN
+        if (vk) bw_vk_free(vk);
+#endif
+        av_frame_free(&frame);
+        av_frame_free(&cpu);
+        av_packet_free(&packet);
+        avcodec_free_context(&codec);
+        avformat_close_input(&input);
+    }
+};
+
+static AVPixelFormat hardware_format(AVCodecContext* codec, const AVPixelFormat* formats) {
+    auto wanted = static_cast<BwDecoder*>(codec->opaque)->format;
+    for (; *formats != AV_PIX_FMT_NONE; ++formats)
+        if (*formats == wanted) return wanted;
+    return AV_PIX_FMT_NONE;
+}
+
+static AVBufferRef* d3d12_device(BwDecoder& d, LUID luid) {
+    // A Vulkan renderer has no D3D12 device to lend. Match the exact adapter.
+    if (!d.device) {
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> adapter;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+            FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) ||
+            FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+                                     IID_PPV_ARGS(&d.device)))) return nullptr;
+    }
+    auto ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D12VA);
+    if (!ref) return nullptr;
+    auto ctx = reinterpret_cast<AVHWDeviceContext*>(ref->data);
+    auto hw = static_cast<AVD3D12VADeviceContext*>(ctx->hwctx);
+    hw->device = d.device.Get();
+    hw->device->AddRef(); // av_hwdevice_ctx_init takes ownership of this reference.
+    if (av_hwdevice_ctx_init(ref) < 0) av_buffer_unref(&ref);
+    return ref;
+}
+
+BwDecoder* bw_open(const char* path, int kind, LUID luid,
+                   ID3D12Device* device, ID3D12CommandQueue* queue) {
+    auto d = std::make_unique<BwDecoder>();
+    if (!d->packet || !d->frame || !d->cpu ||
+        avformat_open_input(&d->input, path, nullptr, nullptr) < 0 ||
+        avformat_find_stream_info(d->input, nullptr) < 0) return nullptr;
+    const AVCodec* decoder = nullptr;
+    d->stream = av_find_best_stream(d->input, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
+    if (d->stream < 0) return nullptr;
+    auto stream = d->input->streams[d->stream];
+    auto rate = av_guess_frame_rate(d->input, stream, nullptr);
+    if (rate.num <= 0 || rate.den <= 0) return nullptr;
+    d->fps = av_q2d(rate);
+    d->codec = avcodec_alloc_context3(decoder);
+    if (!d->codec || avcodec_parameters_to_context(d->codec, stream->codecpar) < 0)
+        return nullptr;
+    d->device = device;
+    d->queue = queue;
+    if (kind == 1) {
+        d->format = AV_PIX_FMT_D3D12;
+        d->codec->hw_device_ctx = d3d12_device(*d, luid);
+    }
+#ifdef BW_VULKAN
+    if (kind == 2) {
+        d->format = AV_PIX_FMT_VULKAN;
+        d->codec->hw_device_ctx = bw_vk_device(luid);
+        if (queue && !(d->vk = bw_vk_new())) d->queue.Reset();
+    }
+#endif
+    if (!d->codec->hw_device_ctx) return nullptr;
+    d->codec->opaque = d.get();
+    d->codec->get_format = hardware_format;
+    d->codec->thread_count = 1;
+    d->codec->pkt_timebase = stream->time_base;
+    if (avcodec_open2(d->codec, decoder, nullptr) < 0) return nullptr;
+    return d.release();
+}
+
+// 1 = hardware frame, 0 = loop boundary, -1 = return to Media Foundation.
+int bw_read(BwDecoder* d, BwFrame* out) {
+    av_frame_unref(d->frame);
+    auto stream = d->input->streams[d->stream];
+    for (;;) {
+        int rc = avcodec_receive_frame(d->codec, d->frame);
+        if (rc == 0) break;
+        if (rc == AVERROR_EOF) {
+            int64_t start = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
+            if (!d->have_frames || av_seek_frame(d->input, d->stream, start, AVSEEK_FLAG_BACKWARD) < 0)
+                return -1;
+            avcodec_flush_buffers(d->codec);
+            d->next_pts = 0;
+            d->have_frames = false;
+            return 0;
+        }
+        if (rc != AVERROR(EAGAIN)) return -1;
+        rc = av_read_frame(d->input, d->packet);
+        if (rc == AVERROR_EOF) {
+            if (avcodec_send_packet(d->codec, nullptr) < 0) return -1;
+            continue;
+        }
+        if (rc < 0) return -1;
+        if (d->packet->stream_index == d->stream)
+            rc = avcodec_send_packet(d->codec, d->packet);
+        av_packet_unref(d->packet);
+        if (rc < 0) return -1;
+    }
+
+    auto f = d->frame;
+    if (f->format != d->format || !f->hw_frames_ctx ||
+        f->width <= 0 || f->height <= 0 || ((f->width | f->height) & 1)) return -1;
+    auto ts = f->best_effort_timestamp;
+    double pts = ts == AV_NOPTS_VALUE ? d->next_pts : ts * av_q2d(stream->time_base);
+    d->next_pts = pts + 1 / d->fps;
+    d->have_frames = true;
+    *out = {uint32_t(f->width), uint32_t(f->height), pts, d->fps, d->queue ? 1 : 0};
+    return 1;
+}
+
+static bool copy_d3d12(BwDecoder& d, ID3D12Resource* dst) {
+    auto src = reinterpret_cast<AVD3D12VAFrame*>(d.frame->data[0]);
+    auto desc = src->texture->GetDesc();
+    if (desc.Format != DXGI_FORMAT_NV12) return false;
+    constexpr auto type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (!d.list) {
+        if (FAILED(d.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d.fence))) ||
+            FAILED(d.device->CreateCommandAllocator(type, IID_PPV_ARGS(&d.allocator))) ||
+            FAILED(d.device->CreateCommandList(0, type, d.allocator.Get(), nullptr,
+                                                IID_PPV_ARGS(&d.list)))) return false;
+    } else if (FAILED(d.allocator->Reset()) || FAILED(d.list->Reset(d.allocator.Get(), nullptr))) {
+        return false;
+    }
+
+    // The decoder returns both planes to COMMON. Transition only this array slice.
+    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    for (UINT i = 0; i < 2; ++i) {
+        barriers[i].Transition = {src->texture, src->subresource_index + i * desc.DepthOrArraySize,
+                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    }
+    barriers[2].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    d.list->ResourceBarrier(3, barriers);
+    for (UINT i = 0; i < 2; ++i) {
+        D3D12_TEXTURE_COPY_LOCATION from = {src->texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION to = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        from.SubresourceIndex = barriers[i].Transition.Subresource;
+        to.SubresourceIndex = i;
+        D3D12_BOX region = {0, 0, 0, UINT(d.frame->width) >> i, UINT(d.frame->height) >> i, 1};
+        d.list->CopyTextureRegion(&to, 0, 0, 0, &from, &region);
+    }
+    for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    d.list->ResourceBarrier(3, barriers);
+    if (FAILED(d.list->Close()) ||
+        FAILED(d.queue->Wait(src->sync_ctx.fence, src->sync_ctx.fence_value))) return false;
+    ID3D12CommandList* lists[] = {d.list.Get()};
+    d.queue->ExecuteCommandLists(1, lists);
+    // Finish the GPU copy before libavcodec can reuse a decoded reference picture.
+    // The decoder thread waits here. No pixel data is mapped or read back.
+    return SUCCEEDED(d.queue->Signal(d.fence.Get(), ++d.serial)) &&
+           SUCCEEDED(d.fence->SetEventOnCompletion(d.serial, nullptr));
+}
+
+static bool copy_cpu(BwDecoder& d, uint8_t* dst) {
+    av_frame_unref(d.cpu);
+    if (av_hwframe_transfer_data(d.cpu, d.frame, 0) < 0 || d.cpu->format != AV_PIX_FMT_NV12)
+        return false;
+    for (int i = 0; i < 2; ++i) {
+        for (int y = 0; y < (d.frame->height >> i); ++y) {
+            memcpy(dst, d.cpu->data[i] + y * d.cpu->linesize[i], d.frame->width);
+            dst += d.frame->width;
+        }
+    }
+    return true;
+}
+
+int bw_copy(BwDecoder* d, ID3D12Resource** dst, uint8_t* nv12) {
+    if (!d->queue) return copy_cpu(*d, nv12);
+    ComPtr<ID3D12Resource> target = *dst;
+    if (!target) {
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = d->frame->width;
+        desc.Height = d->frame->height;
+        desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        auto flags = d->format == AV_PIX_FMT_VULKAN ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE;
+        if (FAILED(d->device->CreateCommittedResource(&heap, flags, &desc,
+                   D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&target)))) return 0;
+    }
+    bool ok = false;
+    if (d->format == AV_PIX_FMT_D3D12) ok = copy_d3d12(*d, target.Get());
+#ifdef BW_VULKAN
+    if (d->format == AV_PIX_FMT_VULKAN)
+        ok = bw_vk_copy(d->vk, d->frame, d->device.Get(), d->queue.Get(), target.Get());
+#endif
+    if (ok && !*dst) *dst = target.Detach();
+    return ok;
+}
+
+void bw_close(BwDecoder* d) {
+    delete d;
+}

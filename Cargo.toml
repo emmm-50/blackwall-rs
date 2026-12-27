@@ -7,6 +7,7 @@ description = "Native Windows port of a WebGL 2 wallpaper using Rust, wgpu and M
 repository = "https://github.com/emmm-50/blackwall-rs"
 
 [dependencies]
+ash = "0.38"
 wgpu = "24"
 raw-window-handle = "0.6"
 pollster = "0.4"
@@ -22,6 +23,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",
@@ -31,6 +33,9 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
     "Win32_Graphics_Dxgi",
 ]
 

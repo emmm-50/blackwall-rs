@@ -3,12 +3,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuPreference {
+    Auto,
+    Integrated,
+    Discrete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoInterop {
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoDecoder {
+    Auto,
+    D3d12va,
+    Vulkan,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub video_path: String,
     pub mask_path: String,
+    pub gpu_preference: GpuPreference,
+    pub video_interop: VideoInterop,
+    pub video_decoder: VideoDecoder,
+    pub warmup_frames: u32,
     pub fps_cap: u32,
+    pub fps_battery: u32,
     pub fps_background: u32,
     pub pause_on_fullscreen: bool,
     pub pause_on_maximized: bool,
@@ -23,6 +51,7 @@ pub struct AppConfig {
     pub server_leds: f32,
 
     pub audio_reactive: bool,
+    pub audio_on_battery: bool,
     pub audio_sensitivity: f32,
 
     pub sandevistan_mode: bool,
@@ -39,10 +68,15 @@ impl Default for AppConfig {
         Self {
             video_path: "bg_4k.webm".to_string(),
             mask_path: "vfx_masks.png".to_string(),
-            fps_cap: 180,
+            gpu_preference: GpuPreference::Auto,
+            video_interop: VideoInterop::Auto,
+            video_decoder: VideoDecoder::Auto,
+            warmup_frames: 150,
+            fps_cap: 120,
+            fps_battery: 60,
             fps_background: 30,
             pause_on_fullscreen: true,
-            pause_on_maximized: false,
+            pause_on_maximized: true,
             auto_pause_when_covered: false,
 
             vfx_master: true,
@@ -54,6 +88,7 @@ impl Default for AppConfig {
             server_leds: 60.0,
 
             audio_reactive: true,
+            audio_on_battery: false,
             audio_sensitivity: 65.0,
 
             sandevistan_mode: false,

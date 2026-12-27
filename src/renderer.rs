@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::num::NonZeroIsize;
 use std::path::Path;
+use std::sync::Arc;
+use crate::interop::Surface;
 
 use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{
@@ -9,7 +11,7 @@ use raw_window_handle::{
 };
 use windows::Win32::Foundation::HWND;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, GpuPreference, VideoInterop};
 use crate::video::{VideoFrame, VideoShared};
 
 pub struct Win32SurfaceTarget {
@@ -99,6 +101,72 @@ struct MainUniforms {
     _pad1: f32,
 
     wave_bins: [[f32; 4]; 8],
+    particles: Particles,
+}
+
+// Bin particles in the same post-parallax UV space as the mask. The two
+// bitsets per tile preserve the original composite order and overlapping dots.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Particles {
+    dust: [[f32; 4]; 16],
+    embers: [[f32; 4]; 26],
+    tiles: [[u32; 4]; 256],
+}
+
+impl Particles {
+    fn mark(&mut self, x: f32, y: f32, rx: f32, ry: f32, channel: usize, i: usize) {
+        let tile = |uv: f32| ((uv * 16.0) as usize).min(15);
+        for row in tile(y - ry)..=tile(y + ry) {
+            for col in tile(x - rx)..=tile(x + rx) {
+                self.tiles[row * 16 + col][channel] |= 1 << i;
+            }
+        }
+    }
+
+    fn at(time: f32, cfg: &AppConfig) -> Self {
+        fn hash(x: f32) -> f32 {
+            let p = (x * 0.1031).fract();
+            let p = p * (p + 33.33);
+            (p * (p + p)).fract()
+        }
+        fn fade(x: f32) -> f32 {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        }
+        let mut p = Self::zeroed();
+        if !cfg.vfx_master {
+            return p;
+        }
+        for i in 0..p.dust.len() {
+            let f = i as f32;
+            let x = (hash(f * 13.7 + 1.1) + time * (0.008 + hash(f * 3.1) * 0.012)).fract();
+            if x < 0.22 { continue; }
+            let y = (hash(f * 29.3 + 4.7) + time * (0.003 + hash(f * 7.9) * 0.006)).fract();
+            let size = 0.001 + hash(f * 5.3) * 0.0014;
+            let twinkle = 0.45 + 0.55 * (time * (1.2 + hash(f * 9.1) * 2.0) + f * 2.1).sin();
+            p.dust[i] = [x, y, size, twinkle * 0.22];
+            p.mark(x, y, size * 9.0 / 16.0, size, 0, i);
+        }
+        if cfg.blackwall_scan <= 1.0 { return p; }
+        for i in 0..p.embers.len() {
+            let f = i as f32;
+            let speed = 0.032 + hash(f * 9.47 + 0.9) * 0.055;
+            let phase = (hash(f * 31.13 + 5.1) + time * speed).fract();
+            let y = 0.665 - 0.65 * phase;
+            let sway = (time * (0.7 + hash(f * 5.3) * 1.1) + f * 4.2).sin() * 0.0032;
+            let x = 0.312 + 0.036 * phase
+                + (hash(f * 17.31 + 2.7) - 0.5) * 0.044 * (1.0 + phase) + sway;
+            let size = 1.05 + hash(f * 11.9) * 1.05;
+            let life = fade(phase / 0.14) * fade((1.0 - phase) / 0.22);
+            let shimmer = 0.55 + 0.45 * (time * (2.0 + hash(f * 7.1) * 3.0) + f * 3.7).sin();
+            let sign = if hash(f * 23.1) > 0.72 { -1.0 } else { 1.0 };
+            p.embers[i] = [x, y, -1.0 / (size * size), sign * life * shimmer];
+            // Beyond five radii the Gaussian contributes less than 1.4e-11.
+            p.mark(x, y, 5.0 * size / 1920.0, 5.0 * size / (1080.0 * 0.58), 1, i);
+        }
+        p
+    }
 }
 
 struct VideoTextures {
@@ -179,9 +247,13 @@ impl SimulationState {
     }
 }
 
+pub type Bindings = (wgpu::BindGroup, [wgpu::BindGroup; 2], [wgpu::BindGroup; 2]);
+
 pub struct Renderer {
+    current_surface: Option<Arc<Surface>>,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
+    pub device: wgpu::Device,
+    pub adapter_info: wgpu::AdapterInfo,
     queue: wgpu::Queue,
     surface_cfg: wgpu::SurfaceConfiguration,
 
@@ -219,40 +291,77 @@ pub struct Renderer {
     pub sim: SimulationState,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, mask_path: &Path) -> Self {
-        let width = width.max(1);
-        let height = height.max(1);
-
-        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+fn open_gpu(
+    hwnd: HWND,
+    cfg: &AppConfig,
+) -> Option<(wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    use wgpu::{Backends, DeviceType, Features};
+    let enabled = Backends::from_env().unwrap_or(Backends::DX12 | Backends::VULKAN);
+    // Avoid loading the Vulkan driver on a successful DX12 startup.
+    for backends in [Backends::DX12, Backends::VULKAN] {
+        if !enabled.contains(backends) {
+            continue;
+        }
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             ..Default::default()
         });
+        let Ok(surface) = instance.create_surface(Win32SurfaceTarget::new(hwnd)) else {
+            continue;
+        };
+        let mut adapters = instance.enumerate_adapters(backends);
+        adapters.retain(|adapter| {
+            let kind = adapter.get_info().device_type;
+            match cfg.gpu_preference {
+                GpuPreference::Integrated => kind == DeviceType::IntegratedGpu,
+                GpuPreference::Discrete => kind == DeviceType::DiscreteGpu,
+                GpuPreference::Auto => kind != DeviceType::Cpu,
+            }
+        });
+        adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
+            DeviceType::IntegratedGpu => 0,
+            DeviceType::DiscreteGpu => 1,
+            _ => 2,
+        });
+        for adapter in adapters {
+            if !adapter.is_surface_supported(&surface) {
+                continue;
+            }
+            let request = |required_features| {
+                pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("blackwall-device"),
+                        required_features,
+                        required_limits: wgpu::Limits::downlevel_defaults()
+                            .using_resolution(adapter.limits()),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    },
+                    None,
+                ))
+            };
+            let nv12 = Features::TEXTURE_FORMAT_NV12;
+            let result = if backends == Backends::DX12
+                && cfg.video_interop == VideoInterop::Auto
+                && adapter.features().contains(nv12)
+            {
+                request(nv12).or_else(|_| request(Features::empty()))
+            } else {
+                request(Features::empty())
+            };
+            if let Ok((device, queue)) = result {
+                return Some((surface, adapter, device, queue));
+            }
+        }
+    }
+    None
+}
 
-        let target = Box::new(Win32SurfaceTarget::new(hwnd));
-        let surface = instance
-            .create_surface(target)
-            .expect("Failed to create wgpu surface");
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("No suitable GPU adapter found");
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("blackwall-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .expect("Failed to create wgpu device");
+impl Renderer {
+    pub fn new(hwnd: HWND, width: u32, height: u32, mask_path: &Path, cfg: &AppConfig) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let (surface, adapter, device, queue) = open_gpu(hwnd, cfg)
+            .expect("No compatible GPU for gpu_preference and WGPU_BACKEND");
 
         let caps = surface.get_capabilities(&adapter);
         // Prefer non-sRGB BGRA8/RGBA8 to match WebGL2 direct output curve 1:1
@@ -385,7 +494,7 @@ impl Renderer {
             &copy_bgl,
             &motion_bgl,
             &main_bgl,
-            &vid_textures,
+            &vid_textures.y_view, &vid_textures.uv_view,
             &mask_view,
             &prev_view,
             &mom_view,
@@ -396,6 +505,8 @@ impl Renderer {
         );
 
         Self {
+            current_surface: None,
+            adapter_info: adapter.get_info(),
             surface,
             device,
             queue,
@@ -437,7 +548,22 @@ impl Renderer {
     }
 
     fn upload_video_frame(&mut self, frame: &VideoFrame) {
-        if self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
+        if let Some(surface) = &frame.surface {
+            let bindings = surface.bindings.get_or_init(|| {
+                let view = |aspect, format| surface.texture.create_view(&wgpu::TextureViewDescriptor {
+                    aspect, format: Some(format), ..Default::default()
+                });
+                let y = view(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
+                let uv = view(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+                build_bind_groups(&self.device, &self.copy_bgl, &self.motion_bgl, &self.main_bgl,
+                    &y, &uv, &self.mask_view, &self.prev_view, &self.mom_view, &self.sampler,
+                    &self.copy_ubuf, &self.motion_ubuf, &self.main_ubuf)
+            });
+            (self.copy_bg, self.motion_bg, self.main_bg) = bindings.clone();
+            self.current_surface = Some(Arc::clone(surface));
+            return;
+        }
+        if self.current_surface.take().is_some() || self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
             self.vid_textures =
                 create_video_textures(&self.device, &self.queue, frame.width, frame.height);
             let (c_bg, m_bg, main_bg) = build_bind_groups(
@@ -445,7 +571,7 @@ impl Renderer {
                 &self.copy_bgl,
                 &self.motion_bgl,
                 &self.main_bgl,
-                &self.vid_textures,
+                &self.vid_textures.y_view, &self.vid_textures.uv_view,
                 &self.mask_view,
                 &self.prev_view,
                 &self.mom_view,
@@ -772,6 +898,7 @@ impl Renderer {
             _pad0: 0.0,
             _pad1: 0.0,
             wave_bins: packed_waves,
+            particles: Particles::at(t, cfg),
         };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_u));
@@ -1080,7 +1207,8 @@ fn build_bind_groups(
     copy_bgl: &wgpu::BindGroupLayout,
     motion_bgl: &wgpu::BindGroupLayout,
     main_bgl: &wgpu::BindGroupLayout,
-    vid: &VideoTextures,
+    y_view: &wgpu::TextureView,
+    uv_view: &wgpu::TextureView,
     mask_view: &wgpu::TextureView,
     prev_view: &wgpu::TextureView,
     mom_view: &[wgpu::TextureView; 2],
@@ -1088,13 +1216,13 @@ fn build_bind_groups(
     copy_ubuf: &wgpu::Buffer,
     motion_ubuf: &wgpu::Buffer,
     main_ubuf: &wgpu::Buffer,
-) -> (wgpu::BindGroup, [wgpu::BindGroup; 2], [wgpu::BindGroup; 2]) {
+) -> Bindings {
     let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("copy_bg"),
         layout: copy_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry { binding: 3, resource: copy_ubuf.as_entire_binding() },
         ],
@@ -1105,8 +1233,8 @@ fn build_bind_groups(
             label: Some("motion_bg"),
             layout: motion_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(prev_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mom_view[idx]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
@@ -1120,8 +1248,8 @@ fn build_bind_groups(
             label: Some("main_bg"),
             layout: main_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mask_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mom_view[idx]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },

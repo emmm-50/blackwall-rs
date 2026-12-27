@@ -2,6 +2,8 @@
 
 mod audio;
 mod config;
+mod ffmpeg;
+mod interop;
 mod renderer;
 mod video;
 
@@ -18,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -25,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
     GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetParent, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, IsWindowVisible, IsZoomed, LoadCursorW, PeekMessageW,
+    MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
     PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT,
     GWL_EXSTYLE, GWL_STYLE, IDC_ARROW, LWA_ALPHA, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SMTO_NORMAL,
@@ -191,27 +195,31 @@ enum ForegroundState {
     Fullscreen,
 }
 
+fn on_ac_power() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status).is_ok() && status.ACLineStatus == 1 }
+}
+
 fn classify_foreground(our_hwnd: HWND) -> ForegroundState {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == our_hwnd || !IsWindowVisible(fg).as_bool() {
+        if fg == our_hwnd {
             return ForegroundState::Desktop;
+        }
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return ForegroundState::Windowed;
         }
 
         let mut class_buf = [0u16; 128];
         let len = GetClassNameW(fg, &mut class_buf) as usize;
         if len > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..len]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "NotifyIconOverflowWindow"
-                    | "Windows.UI.Core.CoreWindow"
-            ) {
+            if matches!(cls.as_str(), "Progman" | "WorkerW") {
                 return ForegroundState::Desktop;
+            }
+            if matches!(cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow") {
+                return ForegroundState::Windowed;
             }
         }
 
@@ -369,22 +377,28 @@ fn main() {
 
     let (hwnd, cw, ch) = create_native_window(mode);
 
+    let mut renderer = Renderer::new(hwnd, cw, ch, &mask_path, &cfg_watcher.cfg);
     let video_shared = Arc::new(VideoShared::new());
-    spawn_video_thread(video_path, Arc::clone(&video_shared));
+    let video = spawn_video_thread(
+        video_path,
+        Arc::clone(&video_shared),
+        renderer.device.clone(),
+        renderer.adapter_info.clone(),
+        cfg_watcher.cfg.video_decoder,
+    );
 
     let audio_levels = Arc::new(AudioLevels::new());
-    let audio_paused = Arc::new(AtomicBool::new(false));
+    let audio_paused = Arc::new(AtomicBool::new(true));
     let audio_stop = Arc::new(AtomicBool::new(false));
-    spawn_audio_thread(
+    let audio = spawn_audio_thread(
         Arc::clone(&audio_levels),
         Arc::clone(&audio_paused),
         Arc::clone(&audio_stop),
     );
 
-    let mut renderer = Renderer::new(hwnd, cw, ch, &mask_path);
-
     let mut manual_pause = false;
-    let mut fg_state = ForegroundState::Desktop;
+    let mut fg_state = classify_foreground(hwnd);
+    let mut plugged_in = on_ac_power();
     let mut rendered_video_frames: u32 = 0;
     let mut last_cover_check = Instant::now();
     let mut last_frame_time = Instant::now();
@@ -444,16 +458,17 @@ fn main() {
 
         cfg_watcher.poll_reload();
 
-        // Classify every 200 ms. Wait for real frames before allowing an automatic pause.
-        if mode != RunMode::Windowed && last_cover_check.elapsed().as_millis() >= 200 {
+        // Classify every 200 ms, including while paused.
+        if last_cover_check.elapsed().as_millis() >= 200 {
             last_cover_check = Instant::now();
             fg_state = classify_foreground(hwnd);
-        } else if mode == RunMode::Windowed {
-            fg_state = ForegroundState::Desktop;
+            plugged_in = on_ac_power();
         }
 
         let cfg = &cfg_watcher.cfg;
-        let auto_paused = if mode == RunMode::Windowed || rendered_video_frames < 5 {
+        // Pausing before the 780M driver has seen enough presents leaves a
+        // thread spinning. Warm up once (about five seconds at 30 FPS).
+        let auto_paused = if mode == RunMode::Windowed || rendered_video_frames < cfg.warmup_frames {
             false
         } else {
             match fg_state {
@@ -465,30 +480,46 @@ fn main() {
         };
 
         let paused = manual_pause || auto_paused;
-        video_shared.paused.store(paused, Ordering::Relaxed);
-        audio_paused.store(paused || !cfg.audio_reactive, Ordering::Relaxed);
+        if video_shared.paused.swap(paused, Ordering::AcqRel) && !paused {
+            video.thread().unpark();
+        }
+        let analyze_audio = cfg.audio_reactive && (plugged_in || cfg.audio_on_battery) && !paused;
+        if audio_paused.swap(!analyze_audio, Ordering::AcqRel) && analyze_audio {
+            audio.thread().unpark();
+        }
 
         if paused {
             last_frame_time = Instant::now();
             next_deadline = Instant::now();
-            thread::sleep(Duration::from_millis(80));
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 200, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
             continue;
         }
 
         let now = Instant::now();
         if now < next_deadline {
             let remain = next_deadline - now;
-            if remain > Duration::from_millis(2) {
-                thread::sleep(remain - Duration::from_millis(1));
-            }
+            thread::sleep(remain);
             continue;
         }
+
+        let desktop_cap = if plugged_in { cfg.fps_cap } else { cfg.fps_battery };
+        let target_fps = match fg_state {
+            ForegroundState::Desktop => desktop_cap,
+            _ => cfg.fps_background.min(desktop_cap),
+        }.clamp(10, 240);
+        video_shared.output_fps.store(target_fps, Ordering::Relaxed);
 
         let dt = (now - last_frame_time).as_secs_f32();
         last_frame_time = now;
 
         let (mx, my) = query_normalized_cursor(hwnd);
-        let raw_audio = audio_levels.get();
+        let raw_audio = if analyze_audio {
+            audio_levels.get()
+        } else {
+            (0.0, 0.0, 0.0)
+        };
         if renderer.render(
             dt,
             cfg,
@@ -500,15 +531,13 @@ fn main() {
             rendered_video_frames = rendered_video_frames.saturating_add(1);
         }
 
-        let target_fps = match fg_state {
-            ForegroundState::Desktop => cfg.fps_cap,
-            _ => cfg.fps_background.min(cfg.fps_cap),
-        }
-        .clamp(10, 240) as f64;
-        let interval = Duration::from_secs_f64(1.0 / target_fps);
+        let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
         next_deadline = (next_deadline + interval).max(Instant::now());
     }
 
-    video_shared.stop.store(true, Ordering::Relaxed);
-    audio_stop.store(true, Ordering::Relaxed);
+    video_shared.stop.store(true, Ordering::Release);
+    audio_stop.store(true, Ordering::Release);
+    video.thread().unpark();
+    audio.thread().unpark();
+    let _ = video.join();
 }
