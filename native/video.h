@@ -42,7 +42,8 @@ __declspec(dllexport) void bw_close(BwDecoder*);
 AVFrame* bw_frame(BwDecoder*);
 
 #ifdef BW_VULKAN
-bool bw_vk_adapter(uint32_t gpu, LUID* out);
+bool bw_vk_adapter(uint32_t gpu, const char* extension, LUID* out);
+BwDecoder* bw_open_direct(const char* path, uint32_t gpu, const char** codec);
 struct BwPresent;
 struct BwShader { const uint32_t* words; size_t bytes; };
 struct BwInit {

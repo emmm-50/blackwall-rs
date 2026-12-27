@@ -57,15 +57,34 @@ Get-Content "$bin\video.log"
 
 两种解码器只接收所选显卡上的硬件帧。目标格式是双平面 8 位 NV12，宽高均为偶数。D3D12 Video 复用 DX12 渲染设备，在同一命令队列上等待解码围栏，复制两个平面，再由解码线程等待复制完成后释放引用帧。Vulkan Video 用 Windows LUID 匹配物理设备，再按设备 UUID 创建 FFmpeg 上下文。DX12 渲染时尝试导入共享纹理，并通过时间线信号量和 D3D12 围栏同步。两种路径均复用最多三个渲染纹理槽。
 
-开启 Vulkan **渲染**或设置 `video_interop = "off"` 时，实验解码器使用 CPU 读回路径。它仍需硬件解码支持。缺少 DLL、适配器不匹配或解码失败时，程序尝试同卡 Media Foundation 硬件解码，最后尝试系统软件解码。切回 `video_decoder = "auto"` 并重启即可停用实验模块。
+开启 wgpu Vulkan 渲染并选择 `d3d12va` 时，程序可将 Y 和 UV 平面写入 Vulkan 可采样的共享图像。日志显示 `D3D12 to Vulkan direct GPU planes` 时表明该路径已启用。共享不可用、显式关闭共享，或选择 wgpu Vulkan 渲染配合 `video_decoder = "vulkan"` 时，视频可能经过 CPU 读回。缺少 blackwall-video.dll、适配器不匹配或解码失败时，程序尝试同卡 Media Foundation 硬件解码，最后尝试系统软件解码。
 
 ## 第三方许可
 
 此处使用的 BtbN shared 构建随附 GNU LGPL v3 许可。本项目动态链接其 FFmpeg 库。仓库未附 FFmpeg 运行库、开发包、Vulkan 头文件或媒体素材。再分发时请核对实际构建的许可文件和 [FFmpeg 法律说明](https://ffmpeg.org/legal.html)，保留相关声明并履行对应的源代码提供义务。
 
-## 纯 Vulkan Video VP9：解码图像直接呈现
+## 单设备 Vulkan Video
 
-仅在 Windows、Vulkan Video VP9 硬解及相应采样/交换链能力可用时选择本路径。它不经 D3D12 或 wgpu 导入：FFmpeg 产生的 NV12 VkImage 直接创建 Y/UV 视图，着色与呈现和解码使用同一 Vulkan 逻辑设备。参考帧生命周期和跨队列访问仍需 Vulkan 信号量；不是 GPU 无访存。全屏暂停时不推进解码。此专用构建无自动 D3D12 后备；请保留原先可用的独立版本以便手动回滚。
+在 Windows 上，程序先识别视频编码，再按 `gpu_preference` 和对应的 VP9 或 H.264 解码扩展选择显卡。FFmpeg 解码、着色与呈现使用同一 Vulkan 逻辑设备。着色器直接采样 NV12 图像的 Y 和 UV 平面，省去跨 API 复制，仍需信号量同步和参考帧管理。全屏暂停时不推进解码。
+
+需要驱动支持相应视频格式、交换链和可采样的双平面 8 位 NV12 图像。目前要求可视尺寸等于分配尺寸，带填充的硬解表面可能无法使用。已在 Radeon 780M 验证 3840×2160 VP9 和 2560×1440 H.264。此路径初始化失败时不会自动切换后端。
+
+使用默认 Rust 构建时，按照上方 MSVC 步骤设置目录和安装 FFmpeg DLL，再执行以下命令构建单设备模块。保留普通模块即可在两种模式间切换。
+
+```powershell
+Push-Location $build.FullName
+try {
+    cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /LD /DBW_VULKAN /DBW_DIRECT_ONLY `
+        "/I$ff\include" "/I$vk\include" "$src\video.cpp" "$src\vulkan.cpp" "$src\present.cpp" `
+        /link /out:blackwall-vulkan.dll "/LIBPATH:$ff\lib" avformat.lib avcodec.lib avutil.lib
+    if ($LASTEXITCODE -ne 0) { throw 'Vulkan DLL build failed' }
+    Copy-Item .\blackwall-vulkan.dll -Destination $bin
+} finally {
+    Pop-Location
+}
+```
+
+在现有 `blackwall.toml` 中改为 `video_decoder = "vulkan_direct"`，重启后检查日志中的编码、显卡和 `one device`。要完全去掉 wgpu，可执行 `cargo build --release --locked --no-default-features`。该专用 EXE 始终使用单设备路径。
 
 以下是在仓库根目录使用 LLVM-MinGW 的构建步骤。先按上文设置匹配的 Rust 目标/链接器，再将同版本 FFmpeg 与 Vulkan 头文件、导入库放到本机。以实际安装目录设置 FF、VK_HEADERS、LLVM_MINGW 环境变量。
 

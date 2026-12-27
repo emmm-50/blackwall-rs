@@ -9,7 +9,7 @@ mask_path = "vfx_masks.png"
 gpu_preference = "auto"       # auto, integrated or discrete
 video_interop = "auto"        # auto or off (GPU frame sharing)
 prefer_vulkan = false        # Try Vulkan presentation before DX12 (restart required).
-video_decoder = "auto"        # auto, d3d12va or vulkan
+video_decoder = "auto"        # auto, d3d12va, vulkan or vulkan_direct (VP9/H.264)
 
 # Desktop on AC / battery, then desktop without focus.
 # Maximized and fullscreen apps pause rendering and decoding.

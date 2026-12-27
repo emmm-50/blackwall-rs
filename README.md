@@ -52,7 +52,7 @@ $bin = '.\target\x86_64-pc-windows-gnullvm\release'
 
 </details>
 
-具备 VP9 硬解与对应 Vulkan 呈现能力的 Windows 机器也可构建[纯 Vulkan Video 版本](native/README.md#纯-vulkan-video-vp9解码图像直接呈现)，直接采样解码图像，无 D3D12 待命。
+具备相应 Vulkan Video 硬解和呈现能力的 Windows 机器也可使用[单设备 Vulkan Video](native/README.md#单设备-vulkan-video)，直接采样 VP9 或 H.264 解码图像。
 
 ## 运行模式
 
@@ -84,7 +84,7 @@ $bin = '.\target\x86_64-pc-windows-gnullvm\release'
 | 普通窗口或任务栏有焦点 | 30 FPS，同时受当前电源上限约束 | `fps_background` |
 | 前台窗口最大化或全屏 | 保留最后一帧，暂停绘制、解码和音频分析 | `pause_on_maximized`、`pause_on_fullscreen` |
 
-启动时先提交 `warmup_frames` 帧有效画面再允许自动暂停。默认 150 帧，按 30 FPS 约需 5 秒。这可避免部分 Radeon 780M 驱动在过早暂停后持续占用一个逻辑核心。可设置为 0 跳过预热。恢复时无需重新预热。预览窗口可手动暂停。实际帧率受驱动、负载和刷新率影响。
+启动时先提交 `warmup_frames` 帧有效画面再允许自动暂停。默认 150 帧，按 30 FPS 约需 5 秒。Radeon 780M 的驱动在过早暂停后可能持续占用一个逻辑核心。测试中 D3D12 Video 使用 150 帧即可正常暂停，单设备 Vulkan 播放 1440p H.264 时建议先试 300 帧。可设置为 0 跳过预热。恢复时无需重新预热。预览窗口可手动暂停。实际帧率受驱动、负载和刷新率影响。
 
 `audio_reactive` 是声音联动总开关。默认 `audio_on_battery = false`，使用电池或电源状态未知时停止 WASAPI 采集和频谱分析，再次插电后按配置恢复。设为 `true` 可允许离电分析。暂停时解码和音频线程挂起，WASAPI 停止采集并清空缓冲，主线程等待窗口消息并定期检查状态。
 
@@ -98,9 +98,12 @@ $bin = '.\target\x86_64-pc-windows-gnullvm\release'
 | --- | --- | --- |
 | `gpu_preference` | `"auto"` | 同一渲染后端优先核显，再试其他硬件。`"integrated"` 只用核显，`"discrete"` 只用独显。指定类型没有可用设备时启动失败。 |
 | `video_interop` | `"auto"` | DX12 上优先使用共享 NV12 纹理。`"off"` 可关闭共享，保留硬解并通过系统内存传递画面。 |
-| `video_decoder` | `"auto"` | 默认使用 Media Foundation。实验选项 `"d3d12va"`、`"vulkan"` 需要另行构建[可选解码模块](native/README.md)。 |
+| `prefer_vulkan` | `false` | 设为 `true` 时，wgpu 优先尝试 Vulkan 呈现。 |
+| `video_decoder` | `"auto"` | 默认使用 Media Foundation。`"d3d12va"`、`"vulkan"` 使用 [blackwall-video.dll](native/README.md)。`"vulkan_direct"` 使用独立的 blackwall-vulkan.dll 在同一 Vulkan 设备上解码和呈现。 |
 
 默认先尝试 DX12，设备不可用时再试 Vulkan。要单独选择渲染后端，可在当前 PowerShell 会话中设置 `$env:WGPU_BACKEND = 'vulkan'` 或 `'dx12'` 后启动程序。选择 Vulkan 渲染不会自动启用 Vulkan Video 解码。
+
+`vulkan_direct` 绕过 wgpu，因此不受 `prefer_vulkan`、`WGPU_BACKEND` 和 `video_interop` 控制。此模式没有自动后备路径。使用默认构建时，可以改回 `video_decoder = "auto"` 并重启。
 
 ## 视频与特效管线
 

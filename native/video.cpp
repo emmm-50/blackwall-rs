@@ -75,8 +75,9 @@ static AVBufferRef* d3d12_device(BwDecoder& d, LUID luid) {
 }
 
 #endif
-BwDecoder* bw_open(const char* path, int kind, LUID luid,
-                   ID3D12Device* device, ID3D12CommandQueue* queue) {
+static BwDecoder* open_decoder(const char* path, int kind, LUID luid,
+                               ID3D12Device* device, ID3D12CommandQueue* queue,
+                               uint32_t gpu, const char** codec) {
     auto d = std::make_unique<BwDecoder>();
     if (!d->packet || !d->frame || !d->cpu ||
         avformat_open_input(&d->input, path, nullptr, nullptr) < 0 ||
@@ -100,7 +101,19 @@ BwDecoder* bw_open(const char* path, int kind, LUID luid,
     }
 #endif
 #ifdef BW_VULKAN
-    if (kind == 3 && decoder->id == AV_CODEC_ID_VP9) {
+    if (kind == 3) {
+        const char* extension = nullptr;
+        switch (decoder->id) {
+            case AV_CODEC_ID_VP9:  extension = "VK_KHR_video_decode_vp9"; break;
+            case AV_CODEC_ID_H264: extension = "VK_KHR_video_decode_h264"; break;
+            default: return nullptr;
+        }
+        // Direct presentation chooses the adapter after demuxing. The existing
+        // bw_open ABI instead receives the caller's already selected LUID.
+        if (codec) {
+            if (!bw_vk_adapter(gpu, extension, &luid)) return nullptr;
+            *codec = avcodec_get_name(decoder->id);
+        }
         d->format = AV_PIX_FMT_VULKAN;
         d->codec->hw_device_ctx = bw_vk_device(luid, true);
     }
@@ -120,6 +133,17 @@ BwDecoder* bw_open(const char* path, int kind, LUID luid,
     if (avcodec_open2(d->codec, decoder, nullptr) < 0) return nullptr;
     return d.release();
 }
+
+BwDecoder* bw_open(const char* path, int kind, LUID luid,
+                   ID3D12Device* device, ID3D12CommandQueue* queue) {
+    return open_decoder(path, kind, luid, device, queue, 0, nullptr);
+}
+
+#ifdef BW_VULKAN
+BwDecoder* bw_open_direct(const char* path, uint32_t gpu, const char** codec) {
+    return open_decoder(path, 3, {}, nullptr, nullptr, gpu, codec);
+}
+#endif
 
 // 1 = hardware frame, 0 = loop boundary, -1 = return to Media Foundation.
 int bw_read(BwDecoder* d, BwFrame* out) {

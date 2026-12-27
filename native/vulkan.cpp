@@ -12,7 +12,7 @@ using Microsoft::WRL::ComPtr;
 
 // DXGI and Vulkan enumeration order can differ. Resolve the renderer's LUID
 // to FFmpeg's UUID selector without creating a logical device on another GPU.
-static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid, char* uuid, uint32_t gpu, LUID* selected) {
+static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid, char* uuid, uint32_t gpu, LUID* selected, const char* extension) {
     auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get(inst, "vkEnumeratePhysicalDevices"));
     auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get(inst, "vkGetPhysicalDeviceProperties2"));
     uint32_t n = 0;
@@ -34,7 +34,7 @@ static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid,
             std::vector<VkExtensionProperties> list(count);
             if (extensions(dev, nullptr, &count, list.data()) != VK_SUCCESS) continue;
             for (const auto& ext : list) {
-                if (!std::strcmp(ext.extensionName, "VK_KHR_video_decode_vp9")) {
+                if (!std::strcmp(ext.extensionName, extension)) {
                     std::memcpy(selected, id.deviceLUID, sizeof(*selected));
                     return true;
                 }
@@ -49,7 +49,7 @@ static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid,
     return false;
 }
 
-static bool select_gpu(LUID luid, char* uuid, uint32_t gpu, LUID* selected) {
+static bool select_gpu(LUID luid, char* uuid, uint32_t gpu, LUID* selected, const char* extension = nullptr) {
     HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) return false;
     auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
@@ -62,15 +62,15 @@ static bool select_gpu(LUID luid, char* uuid, uint32_t gpu, LUID* selected) {
 
     bool found = false;
     if (create && create(&info, nullptr, &inst) == VK_SUCCESS) {
-        found = find_uuid(get, inst, luid, uuid, gpu, selected);
+        found = find_uuid(get, inst, luid, uuid, gpu, selected, extension);
         reinterpret_cast<PFN_vkDestroyInstance>(get(inst, "vkDestroyInstance"))(inst, nullptr);
     }
     FreeLibrary(lib);
     return found;
 }
 
-bool bw_vk_adapter(uint32_t gpu, LUID* out) {
-    return select_gpu({}, nullptr, gpu, out);
+bool bw_vk_adapter(uint32_t gpu, const char* extension, LUID* out) {
+    return select_gpu({}, nullptr, gpu, out, extension);
 }
 
 AVBufferRef* bw_vk_device(LUID luid, bool present) {

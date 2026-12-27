@@ -1,4 +1,4 @@
-// Direct VP9 presentation on FFmpeg's Vulkan device. No second device,
+// Direct VP9/H.264 presentation on FFmpeg's Vulkan device. No second device,
 // imported memory, video staging buffer or CPU pixel transfer.
 #include "video.h"
 #define VK_NO_PROTOTYPES
@@ -18,7 +18,7 @@ constexpr auto readOnly = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 constexpr auto target = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 constexpr auto upload = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-constexpr VkExtent2D small{480,270};
+constexpr VkExtent2D motionExtent{480,270};
 
 struct Error {};
 void require(bool ok, const char* what) {
@@ -293,13 +293,26 @@ constexpr auto sampleAccess=VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 constexpr auto outputStage=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 constexpr auto outputAccess=VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
 
+static AVVkFrame* sampleable(AVFrame* frame, AVVulkanDeviceContext* vk) {
+    auto fc=reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
+    auto vfc=static_cast<AVVulkanFramesContext*>(fc->hwctx);
+    auto src=reinterpret_cast<AVVkFrame*>(frame->data[0]);
+    require(fc->device_ctx->hwctx==vk && fc->sw_format==AV_PIX_FMT_NV12 &&
+            vfc->format[0]==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+            (vfc->usage&VK_IMAGE_USAGE_SAMPLED_BIT) && (vfc->img_flags&VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+            && vfc->nb_layers<=1 && src->sem[0] && !src->img[1] &&
+            frame->width==fc->width && frame->height==fc->height, "non-sampleable video surface");
+    return src;
+}
+
 void BwPresent::init(const BwInit& init) {
-    LUID id{};
-    require(bw_vk_adapter(init.gpu, &id), "no matching Vulkan VP9 GPU");
-    decoder=bw_open(init.path,3,id,nullptr,nullptr);
-    require(decoder && bw_read(decoder,&info)==1,"VP9 hardware frame unavailable");
+    const char* codec=nullptr;
+    decoder=bw_open_direct(init.path,init.gpu,&codec);
+    require(decoder && bw_read(decoder,&info)==1,"Vulkan hardware frame unavailable");
     auto fc=reinterpret_cast<AVHWFramesContext*>(bw_frame(decoder)->hw_frames_ctx->data);
     vk=static_cast<AVVulkanDeviceContext*>(fc->device_ctx->hwctx);
+    // A format mismatch cannot be fixed by repeatedly reopening the swapchain.
+    sampleable(bw_frame(decoder),vk);
     phys=vk->phys_dev;dev=vk->act_dev;
     auto get=reinterpret_cast<PFN_vkGetDeviceProcAddr>(vk->get_proc_addr(vk->inst,"vkGetDeviceProcAddr"));
     require(get,"no Vulkan loader");
@@ -356,8 +369,8 @@ void BwPresent::init(const BwInit& init) {
     }
     // Only the static mask is uploaded. Initialize the history targets once.
     VkExtent2D size{init.mask_width,init.mask_height};
-    image(mask,size,{});image(prev,small,copy.render);
-    for(auto& m:mom)image(m,small,motion.render);
+    image(mask,size,{});image(prev,motionExtent,copy.render);
+    for(auto& m:mom)image(m,motionExtent,motion.render);
     auto& f=flights[0];
     memcpy(f.mapped,init.mask,maskBytes);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -378,7 +391,7 @@ void BwPresent::init(const BwInit& init) {
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};submit.commandBufferInfoCount=1;submit.pCommandBufferInfos=&cmd;
     VK(ResetFences(dev,1,&f.done));VK(QueueSubmit2(queue,1,&submit,f.done));
     VK(WaitForFences(dev,1,&f.done,VK_TRUE,UINT64_MAX));
-    std::fprintf(stderr,"Vulkan Video: %s VP9 %ux%u -> NV12 -> %ux%u, one device\n",props.deviceName,info.width,info.height,extent.width,extent.height);
+    std::fprintf(stderr,"Vulkan Video: %s %s %ux%u -> NV12 -> %ux%u, one device\n",props.deviceName,codec,info.width,info.height,extent.width,extent.height);
 }
 
 void BwPresent::draw(Flight& f,Pass& pass,Image& out,VkExtent2D size,
@@ -416,7 +429,7 @@ void BwPresent::draw(Flight& f,Pass& pass,Image& out,VkExtent2D size,
 }
 
 int BwPresent::present(const void* uniforms,size_t bytes,double dt,float rate,bool turbulence) {
-    // VP9 references must be decoded even when only every other picture is displayed.
+    // Reference frames must be decoded even when only every other picture is displayed.
     // Keep the current picture across high-refresh draws, never advance during pause.
     bool changed=first;
     if(first){untilNext=1.0/info.fps;first=false;}
@@ -424,19 +437,12 @@ int BwPresent::present(const void* uniforms,size_t bytes,double dt,float rate,bo
     while(untilNext<=0) {
         int rc=bw_read(decoder,&info);
         if(!rc)rc=bw_read(decoder,&info);
-        require(rc==1,"decoder failed while advancing VP9");
+        require(rc==1,"decoder failed while advancing video");
         untilNext+=1.0/info.fps;
         changed=true;
     }
     auto frame=bw_frame(decoder);
-    auto fc=reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
-    auto vfc=static_cast<AVVulkanFramesContext*>(fc->hwctx);
-    auto src=reinterpret_cast<AVVkFrame*>(frame->data[0]);
-    require(fc->device_ctx->hwctx==vk && fc->sw_format==AV_PIX_FMT_NV12 &&
-            vfc->format[0]==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
-            (vfc->usage&VK_IMAGE_USAGE_SAMPLED_BIT) && (vfc->img_flags&VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
-            && vfc->nb_layers<=1 && src->sem[0] && !src->img[1] &&
-            frame->width==fc->width && frame->height==fc->height, "non-sampleable VP9 surface");
+    auto src=sampleable(frame,vk);
     auto& f=flights[turn++%2];
     VK(WaitForFences(dev,1,&f.done,VK_TRUE,UINT64_MAX));
     for(auto& v:f.planes){if(v)DestroyImageView(dev,v,nullptr);v={};}
@@ -466,9 +472,9 @@ int BwPresent::present(const void* uniforms,size_t bytes,double dt,float rate,bo
         const float copyData[]={1,1,0,0};
         memcpy(static_cast<uint8_t*>(f.mapped)+8192,motionData,16);
         memcpy(static_cast<uint8_t*>(f.mapped)+12288,copyData,16);
-        draw(f,motion,mom[1-index],small,prev.view,mom[index].view,8192,16);
+        draw(f,motion,mom[1-index],motionExtent,prev.view,mom[index].view,8192,16);
         index=1-index;
-        draw(f,copy,prev,small,{},{},12288,16);
+        draw(f,copy,prev,motionExtent,{},{},12288,16);
         history=true;
     }else if(!turbulence)history=false;
     lastPts=info.pts;
