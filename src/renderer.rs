@@ -1,6 +1,8 @@
-use std::fs::File;
+use crate::simulation::{load_png_rgba, MainUniforms, SimulationState};
 use std::num::NonZeroIsize;
 use std::path::Path;
+use std::sync::Arc;
+use crate::interop::Surface;
 
 use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{
@@ -9,7 +11,7 @@ use raw_window_handle::{
 };
 use windows::Win32::Foundation::HWND;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, GpuPreference, VideoInterop};
 use crate::video::{VideoFrame, VideoShared};
 
 pub struct Win32SurfaceTarget {
@@ -69,38 +71,6 @@ struct MotionUniforms {
     decay: f32,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct MainUniforms {
-    res: [f32; 2],
-    mouse: [f32; 2],
-    uv_scale: [f32; 2],
-    time: f32,
-    parallax: f32,
-
-    idle_breath: f32,
-    vfx_master: f32,
-    turbulence: f32,
-    rogue_arc: f32,
-
-    blackwall_scan: f32,
-    server_leds: f32,
-    audio_bass: f32,
-    audio_mid: f32,
-
-    audio_high: f32,
-    arc_burst: f32,
-    arc_seed: f32,
-    abyss_dark: f32,
-
-    contrast_punch: f32,
-    sandy_phase: f32,
-    _pad0: f32,
-    _pad1: f32,
-
-    wave_bins: [[f32; 4]; 8],
-}
-
 struct VideoTextures {
     width: u32,
     height: u32,
@@ -110,79 +80,15 @@ struct VideoTextures {
     uv_view: wgpu::TextureView,
 }
 
-pub struct SimulationState {
-    pub sim_time: f32,
-    pub sm_mx: f32,
-    pub sm_my: f32,
-    pub sm_bass: f32,
-    pub sm_mid: f32,
-    pub sm_high: f32,
-    pub prev_bass: f32,
-    pub prev_raw_bass: f32,
-    pub bass_avg: f32,
-
-    pub next_arc_time: f32,
-    pub arc_end_time: f32,
-    pub arc_seed: f32,
-    pub audio_arc_trigger: f32,
-
-    pub sandy_active: bool,
-    pub sandy_elapsed: f32,
-    pub sandy_cooldown: f32,
-
-    pub wave_bins: [f32; 32],
-    pub wave_accum_dt: f32,
-    pub rng_state: u32,
-}
-
-impl SimulationState {
-    pub fn new() -> Self {
-        Self {
-            sim_time: 0.0,
-            sm_mx: 0.0,
-            sm_my: 0.0,
-            sm_bass: 0.0,
-            sm_mid: 0.0,
-            sm_high: 0.0,
-            prev_bass: 0.0,
-            prev_raw_bass: 0.0,
-            bass_avg: 0.08,
-
-            next_arc_time: 2.4,
-            arc_end_time: 0.0,
-            arc_seed: 1.0,
-            audio_arc_trigger: 0.0,
-
-            sandy_active: false,
-            sandy_elapsed: 0.0,
-            sandy_cooldown: 0.0,
-
-            wave_bins: [0.0; 32],
-            wave_accum_dt: 0.0,
-            rng_state: 0x5A17_9C23,
-        }
-    }
-
-    fn next_rand(&mut self) -> f32 {
-        let mut x = self.rng_state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng_state = x;
-        (x as f32) / (u32::MAX as f32)
-    }
-
-    pub fn trigger_sandevistan(&mut self) {
-        self.sandy_active = true;
-        self.sandy_elapsed = 0.0;
-        self.sandy_cooldown = 0.0;
-    }
-}
+pub type Bindings = (wgpu::BindGroup, [wgpu::BindGroup; 2], [wgpu::BindGroup; 2]);
 
 pub struct Renderer {
+    current_vk: Option<Arc<crate::vk_transfer::Slot>>,
+    current_surface: Option<Arc<Surface>>,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub device: wgpu::Device,
+    pub adapter_info: wgpu::AdapterInfo,
+    pub queue: wgpu::Queue,
     surface_cfg: wgpu::SurfaceConfiguration,
 
     sampler: wgpu::Sampler,
@@ -219,40 +125,85 @@ pub struct Renderer {
     pub sim: SimulationState,
 }
 
-impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, mask_path: &Path) -> Self {
-        let width = width.max(1);
-        let height = height.max(1);
-
-        let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+fn open_gpu(
+    hwnd: HWND,
+    cfg: &AppConfig,
+) -> Option<(wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    use wgpu::{Backends, DeviceType, Features};
+    let enabled = Backends::from_env().unwrap_or(Backends::DX12 | Backends::VULKAN);
+    // Avoid loading the Vulkan driver on a successful DX12 startup.
+    let mut order = [Backends::DX12, Backends::VULKAN];
+    if cfg.prefer_vulkan { order.reverse(); }
+    for backends in order {
+        if !enabled.contains(backends) {
+            continue;
+        }
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             ..Default::default()
         });
+        let Ok(surface) = instance.create_surface(Win32SurfaceTarget::new(hwnd)) else {
+            continue;
+        };
+        let mut adapters = instance.enumerate_adapters(backends);
+        adapters.retain(|adapter| {
+            let kind = adapter.get_info().device_type;
+            match cfg.gpu_preference {
+                GpuPreference::Integrated => kind == DeviceType::IntegratedGpu,
+                GpuPreference::Discrete => kind == DeviceType::DiscreteGpu,
+                GpuPreference::Auto => kind != DeviceType::Cpu,
+            }
+        });
+        adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
+            DeviceType::IntegratedGpu => 0,
+            DeviceType::DiscreteGpu => 1,
+            _ => 2,
+        });
+        for adapter in adapters {
+            if !adapter.is_surface_supported(&surface) {
+                continue;
+            }
+            let request = |required_features| {
+                pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("blackwall-device"),
+                        required_features,
+                        required_limits: wgpu::Limits::downlevel_defaults()
+                            .using_resolution(adapter.limits()),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    },
+                    None,
+                ))
+            };
+            let nv12 = Features::TEXTURE_FORMAT_NV12;
+            let result = if backends == Backends::DX12
+                && cfg.video_interop == VideoInterop::Auto
+                && adapter.features().contains(nv12)
+            {
+                request(nv12).or_else(|_| request(Features::empty()))
+            } else if backends == Backends::VULKAN
+                && cfg.video_decoder == crate::config::VideoDecoder::D3d12va
+                && cfg.video_interop == VideoInterop::Auto
+                && adapter.features().contains(Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+            {
+                request(Features::VULKAN_EXTERNAL_MEMORY_WIN32).or_else(|_| request(Features::empty()))
+            } else {
+                request(Features::empty())
+            };
+            if let Ok((device, queue)) = result {
+                return Some((surface, adapter, device, queue));
+            }
+        }
+    }
+    None
+}
 
-        let target = Box::new(Win32SurfaceTarget::new(hwnd));
-        let surface = instance
-            .create_surface(target)
-            .expect("Failed to create wgpu surface");
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("No suitable GPU adapter found");
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("blackwall-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .expect("Failed to create wgpu device");
+impl Renderer {
+    pub fn new(hwnd: HWND, width: u32, height: u32, mask_path: &Path, cfg: &AppConfig) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let (surface, adapter, device, queue) = open_gpu(hwnd, cfg)
+            .expect("No compatible GPU for gpu_preference and WGPU_BACKEND");
 
         let caps = surface.get_capabilities(&adapter);
         // Prefer non-sRGB BGRA8/RGBA8 to match WebGL2 direct output curve 1:1
@@ -385,7 +336,7 @@ impl Renderer {
             &copy_bgl,
             &motion_bgl,
             &main_bgl,
-            &vid_textures,
+            &vid_textures.y_view, &vid_textures.uv_view,
             &mask_view,
             &prev_view,
             &mom_view,
@@ -396,6 +347,9 @@ impl Renderer {
         );
 
         Self {
+            current_vk: None,
+            current_surface: None,
+            adapter_info: adapter.get_info(),
             surface,
             device,
             queue,
@@ -437,7 +391,39 @@ impl Renderer {
     }
 
     fn upload_video_frame(&mut self, frame: &VideoFrame) {
-        if self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
+        let previous_vk = self.current_vk.take();
+        let was_vk = previous_vk.is_some();
+        if let Some(old) = previous_vk {
+            old.release(&self.device, &self.queue);
+        }
+        if let Some(slot) = &frame.vk_slot {
+            slot.acquire(&self.device, &self.queue);
+            let bindings = slot.bindings.get_or_init(|| {
+                let [y, uv] = slot.views();
+                build_bind_groups(&self.device, &self.copy_bgl, &self.motion_bgl, &self.main_bgl,
+                    &y, &uv, &self.mask_view, &self.prev_view, &self.mom_view, &self.sampler,
+                    &self.copy_ubuf, &self.motion_ubuf, &self.main_ubuf)
+            });
+            (self.copy_bg, self.motion_bg, self.main_bg) = bindings.clone();
+            self.current_vk = Some(Arc::clone(slot));
+            return;
+        }
+        if let Some(surface) = &frame.surface {
+            let bindings = surface.bindings.get_or_init(|| {
+                let view = |aspect, format| surface.texture.create_view(&wgpu::TextureViewDescriptor {
+                    aspect, format: Some(format), ..Default::default()
+                });
+                let y = view(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);
+                let uv = view(wgpu::TextureAspect::Plane1, wgpu::TextureFormat::Rg8Unorm);
+                build_bind_groups(&self.device, &self.copy_bgl, &self.motion_bgl, &self.main_bgl,
+                    &y, &uv, &self.mask_view, &self.prev_view, &self.mom_view, &self.sampler,
+                    &self.copy_ubuf, &self.motion_ubuf, &self.main_ubuf)
+            });
+            (self.copy_bg, self.motion_bg, self.main_bg) = bindings.clone();
+            self.current_surface = Some(Arc::clone(surface));
+            return;
+        }
+        if self.current_surface.take().is_some() || was_vk || self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
             self.vid_textures =
                 create_video_textures(&self.device, &self.queue, frame.width, frame.height);
             let (c_bg, m_bg, main_bg) = build_bind_groups(
@@ -445,7 +431,7 @@ impl Renderer {
                 &self.copy_bgl,
                 &self.motion_bgl,
                 &self.main_bgl,
-                &self.vid_textures,
+                &self.vid_textures.y_view, &self.vid_textures.uv_view,
                 &self.mask_view,
                 &self.prev_view,
                 &self.mom_view,
@@ -512,121 +498,20 @@ impl Renderer {
         raw_audio: (f32, f32, f32),
         video_shared: &VideoShared,
     ) -> bool {
-        let dt = dt.clamp(0.001, 0.05);
-        let sens_mouse = (cfg.mouse_sensitivity / 100.0).clamp(0.0, 1.0);
-        let smoothing = (cfg.smoothing / 100.0).clamp(0.02, 0.30);
-
-        // Smooth mouse damping
-        let damp = 1.0 - (-dt * (3.5 + (0.32 - smoothing) * 28.0)).exp();
-        self.sim.sm_mx += (target_mx * sens_mouse - self.sim.sm_mx) * damp;
-        self.sim.sm_my += (target_my * sens_mouse - self.sim.sm_my) * damp;
-
-        let (b_in, m_in, h_in) = if cfg.audio_reactive {
-            raw_audio
-        } else {
-            (0.0, 0.0, 0.0)
+        let (main_u, rate) = self.sim.uniforms(dt, cfg, target_mx, target_my, raw_audio,
+            (self.surface_cfg.width, self.surface_cfg.height));
+        video_shared.set_playback_rate(rate);
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.surface_cfg);
+                return false;
+            }
+            Err(_) => return false,
         };
-
-        // Sandevistan Dual-Gate Audio Impact Detector + Timeline
-        let mut sandy_phase = -1.0f32;
-        let mut time_scale = 1.0f32;
-        if self.sim.sandy_active {
-            self.sim.sandy_elapsed += dt;
-            if self.sim.sandy_elapsed >= 5.0 {
-                self.sim.sandy_active = false;
-                self.sim.sandy_elapsed = 0.0;
-                self.sim.sandy_cooldown = 8.0;
-                sandy_phase = -1.0;
-                time_scale = 1.0;
-            } else {
-                sandy_phase = self.sim.sandy_elapsed;
-                if self.sim.sandy_elapsed < 0.15 {
-                    time_scale = 1.0 - (self.sim.sandy_elapsed / 0.15) * 0.76;
-                } else if self.sim.sandy_elapsed < 4.58 {
-                    time_scale = 0.24;
-                } else {
-                    time_scale =
-                        0.24 + ((self.sim.sandy_elapsed - 4.58) / 0.36).min(1.0) * 0.76;
-                }
-            }
-        } else if cfg.sandevistan_mode {
-            if self.sim.sandy_cooldown > 0.0 {
-                self.sim.sandy_cooldown = (self.sim.sandy_cooldown - dt).max(0.0);
-            }
-            self.sim.bass_avg += (b_in - self.sim.bass_avg) * (dt * 0.65).min(1.0);
-            let raw_delta = b_in - self.sim.prev_raw_bass;
-            let th = (cfg.sandevistan_threshold / 100.0).clamp(0.1, 1.0);
-            let abs_min = 0.14 + 0.34 * th;
-            let surge_ratio = 1.45 + 0.75 * th;
-            let delta_min = 0.045 + 0.105 * th;
-            if cfg.audio_reactive
-                && self.sim.sandy_cooldown <= 0.0
-                && b_in > abs_min
-                && b_in > self.sim.bass_avg.max(0.05) * surge_ratio
-                && raw_delta > delta_min
-            {
-                self.sim.sandy_active = true;
-                self.sim.sandy_elapsed = 0.0;
-                sandy_phase = 0.0;
-            }
-        }
-        self.sim.prev_raw_bass = b_in;
-        video_shared.set_playback_rate(time_scale);
-
-        let sim_dt = dt * time_scale;
-        self.sim.sim_time += sim_dt;
-        let t = self.sim.sim_time;
-
-        let audio_sens = if cfg.audio_reactive {
-            cfg.audio_sensitivity / 100.0
-        } else {
-            0.0
-        };
-        self.sim.sm_bass += ((b_in * 2.4 * audio_sens).min(1.2) - self.sim.sm_bass) * (dt * 16.0).min(1.0);
-        self.sim.sm_mid += ((m_in * 2.2 * audio_sens).min(1.2) - self.sim.sm_mid) * (dt * 12.0).min(1.0);
-        self.sim.sm_high += ((h_in * 2.6 * audio_sens).min(1.2) - self.sim.sm_high) * (dt * 18.0).min(1.0);
-
-        let bass_delta = self.sim.sm_bass - self.sim.prev_bass;
-        self.sim.prev_bass = self.sim.sm_bass;
-        if cfg.audio_reactive
-            && (bass_delta > 0.14 || self.sim.sm_high > 0.58)
-            && t > self.sim.arc_end_time + 0.55
-        {
-            self.sim.audio_arc_trigger = 1.0;
-        }
-
-        // Stochastic Rogue-AI waist-belt micro-lightning envelope
-        let mut arc_burst = 0.0f32;
-        if t >= self.sim.next_arc_time || self.sim.audio_arc_trigger > 0.5 {
-            let dur = if self.sim.audio_arc_trigger > 0.5 {
-                0.15
-            } else {
-                0.14 + self.sim.next_rand() * 0.16
-            };
-            self.sim.arc_end_time = t + dur;
-            self.sim.next_arc_time = self.sim.arc_end_time + 3.6 + self.sim.next_rand() * 4.2;
-            self.sim.audio_arc_trigger = 0.0;
-        }
-        if t < self.sim.arc_end_time {
-            let step_id = (t * 26.0).floor();
-            let flk = (((step_id * 12.9898).sin() * 43758.5453) % 1.0 + 1.0) % 1.0;
-            arc_burst = if flk > 0.28 { 0.55 + 0.45 * flk } else { 0.12 };
-            self.sim.arc_seed = step_id * 0.73 + 3.1;
-        }
-
-        // Physical 32-stage upward tidal propagation buffer
-        self.sim.wave_accum_dt += sim_dt;
-        let step_sec = 0.065;
-        while self.sim.wave_accum_dt >= step_sec {
-            self.sim.wave_accum_dt -= step_sec;
-            for i in (1..32).rev() {
-                self.sim.wave_bins[i] =
-                    self.sim.wave_bins[i - 1] * 0.972 + self.sim.wave_bins[i] * 0.015;
-            }
-            let idle_pulse = (0.5 + 0.5 * (t * (6.28318 / 7.5)).sin()).powf(3.2) * 0.28;
-            let bass_inject = (self.sim.sm_bass * 1.10).min(1.15);
-            self.sim.wave_bins[0] = (idle_pulse + bass_inject).min(1.25);
-        }
+        let out_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         // Check if a new decoded video frame arrived
         let new_frame = video_shared
@@ -661,18 +546,6 @@ impl Renderer {
                 self.has_prev_frame = 0.0;
             }
         }
-
-        let output = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.surface_cfg);
-                return false;
-            }
-            Err(_) => return false,
-        };
-        let out_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut encoder = self
             .device
@@ -738,41 +611,6 @@ impl Renderer {
             self.has_prev_frame = 1.0;
         }
 
-        // Pack wave_bins into 8 vec4s
-        let mut packed_waves = [[0.0f32; 4]; 8];
-        for i in 0..8 {
-            packed_waves[i] = [
-                self.sim.wave_bins[i * 4],
-                self.sim.wave_bins[i * 4 + 1],
-                self.sim.wave_bins[i * 4 + 2],
-                self.sim.wave_bins[i * 4 + 3],
-            ];
-        }
-
-        let main_u = MainUniforms {
-            res: [self.surface_cfg.width as f32, self.surface_cfg.height as f32],
-            mouse: [self.sim.sm_mx, self.sim.sm_my],
-            uv_scale: [1.0, 1.0],
-            time: t,
-            parallax: cfg.parallax_amount / 100.0,
-            idle_breath: if cfg.idle_breath { 1.0 } else { 0.0 },
-            vfx_master: if cfg.vfx_master { 1.0 } else { 0.0 },
-            turbulence: cfg.motion_turbulence / 100.0,
-            rogue_arc: if cfg.rogue_ai_arc { 1.0 } else { 0.0 },
-            blackwall_scan: cfg.blackwall_scan / 100.0,
-            server_leds: cfg.server_leds / 100.0,
-            audio_bass: self.sim.sm_bass,
-            audio_mid: self.sim.sm_mid,
-            audio_high: self.sim.sm_high,
-            arc_burst,
-            arc_seed: self.sim.arc_seed,
-            abyss_dark: cfg.abyss_darkness / 100.0,
-            contrast_punch: cfg.contrast_punch / 100.0,
-            sandy_phase,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            wave_bins: packed_waves,
-        };
         self.queue
             .write_buffer(&self.main_ubuf, 0, bytemuck::bytes_of(&main_u));
 
@@ -1038,49 +876,14 @@ fn load_mask_texture(
     (tex, view)
 }
 
-fn load_png_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    let file = File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(file);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let bytes = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => bytes.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for chunk in bytes.chunks_exact(3) {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            out
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for chunk in bytes.chunks_exact(2) {
-                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for &g in bytes {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
-        _ => return None,
-    };
-    Some((info.width, info.height, rgba))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_bind_groups(
     device: &wgpu::Device,
     copy_bgl: &wgpu::BindGroupLayout,
     motion_bgl: &wgpu::BindGroupLayout,
     main_bgl: &wgpu::BindGroupLayout,
-    vid: &VideoTextures,
+    y_view: &wgpu::TextureView,
+    uv_view: &wgpu::TextureView,
     mask_view: &wgpu::TextureView,
     prev_view: &wgpu::TextureView,
     mom_view: &[wgpu::TextureView; 2],
@@ -1088,13 +891,13 @@ fn build_bind_groups(
     copy_ubuf: &wgpu::Buffer,
     motion_ubuf: &wgpu::Buffer,
     main_ubuf: &wgpu::Buffer,
-) -> (wgpu::BindGroup, [wgpu::BindGroup; 2], [wgpu::BindGroup; 2]) {
+) -> Bindings {
     let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("copy_bg"),
         layout: copy_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry { binding: 3, resource: copy_ubuf.as_entire_binding() },
         ],
@@ -1105,8 +908,8 @@ fn build_bind_groups(
             label: Some("motion_bg"),
             layout: motion_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(prev_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mom_view[idx]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },
@@ -1120,8 +923,8 @@ fn build_bind_groups(
             label: Some("main_bg"),
             layout: main_bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vid.y_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vid.uv_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(y_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(uv_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mask_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&mom_view[idx]) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(sampler) },

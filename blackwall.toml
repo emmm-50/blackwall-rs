@@ -1,19 +1,25 @@
 # Antigravity · Gemini Ti-22 — Blackwall Rust Native Wallpaper Config
-# Runtime parameters reload every 0.5s. Restart after changing asset paths.
+# Restart after changing asset paths, GPU, decoder or interop settings.
+# Other settings reload every 0.5s.
 
 # Path to media assets (relative to exe or absolute)
 video_path = "bg_4k.webm"
 mask_path = "vfx_masks.png"
 
-# 3-Tier Smart Frame Rate (hot-reloads within 0.5s on save!)
-# - Desktop focused:       fps_cap (180Hz silky smooth parallax & VFX)
-# - Normal window focused: fps_background (30fps whisper-quiet)
-# - Fullscreen game/video: pause decoding and rendering, keep the last frame
-fps_cap = 180
+gpu_preference = "auto"       # auto, integrated or discrete
+video_interop = "auto"        # auto or off (GPU frame sharing)
+prefer_vulkan = false        # Try Vulkan presentation before DX12 (restart required).
+video_decoder = "auto"        # auto, d3d12va, vulkan or vulkan_direct (VP9/H.264)
+
+# Desktop on AC / battery, then desktop without focus.
+# Maximized and fullscreen apps pause rendering and decoding.
+fps_cap = 120
+fps_battery = 60
 fps_background = 30
 pause_on_fullscreen = true
-pause_on_maximized = false
+pause_on_maximized = true
 auto_pause_when_covered = false
+warmup_frames = 150           # Render before auto-pause. Use 0 to skip.
 
 # Master VFX & optical shader parameters (matches original project.json defaults)
 vfx_master = true
@@ -26,6 +32,7 @@ server_leds = 60             # 0..100
 
 # Audio reactivity (native Windows WASAPI loopback — no browser needed)
 audio_reactive = true
+audio_on_battery = false      # Also applies when AC power is unknown.
 audio_sensitivity = 65       # 0..150
 
 # Sandevistan 5-second inverted slow-mo Easter egg

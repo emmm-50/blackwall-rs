@@ -56,19 +56,23 @@ pub fn spawn_audio_thread(
     levels: Arc<AudioLevels>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-) {
+) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("wasapi-loopback".into())
         .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Acquire) {
+                if paused.load(Ordering::Acquire) {
+                    thread::park();
+                    continue;
+                }
                 let _ = run_loopback(&levels, &paused, &stop);
                 levels.set(0.0, 0.0, 0.0);
-                if !stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(2));
+                if !stop.load(Ordering::Acquire) && !paused.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_secs(2));
                 }
             }
         })
-        .ok();
+        .expect("Could not start audio thread")
 }
 
 fn run_loopback(
@@ -140,7 +144,14 @@ unsafe fn run_loopback_inner(
     while !stop.load(Ordering::Relaxed) {
         if paused.load(Ordering::Relaxed) {
             levels.set(0.0, 0.0, 0.0);
-            thread::sleep(Duration::from_millis(80));
+            audio_client.Stop()?;
+            audio_client.Reset()?;
+            ring.fill(0.0);
+            while paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                thread::park();
+            }
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            audio_client.Start()?;
             continue;
         }
 
