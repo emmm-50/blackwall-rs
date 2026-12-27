@@ -13,6 +13,7 @@ use windows::Win32::System::LibraryLoader::{
 };
 
 use crate::config::VideoDecoder;
+use crate::vk_transfer::{CopyPlanes, Create, Slot};
 use crate::interop::{writable_slot, Surface};
 use crate::video::{Playback, VideoFrame, VideoShared};
 
@@ -90,6 +91,7 @@ pub(crate) unsafe fn decode(
     path: &Path,
     shared: &VideoShared,
     device: &wgpu::Device,
+    render_queue: &wgpu::Queue,
     backend: wgpu::Backend,
     decoder: VideoDecoder,
     luid: LUID,
@@ -105,6 +107,15 @@ pub(crate) unsafe fn decode(
     };
     let native = Decoder::open(path, decoder, luid, d12, if interop { queue } else { null_mut() })
         .ok_or(())?;
+    // Older DLLs lack the shared-plane entry point. Preserve CPU fallback.
+    let mut create = if backend == wgpu::Backend::Vulkan && decoder == VideoDecoder::D3d12va
+        && device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+    {
+        GetProcAddress(native._lib.0, s!("bw_create_plane"))
+            .zip(GetProcAddress(native._lib.0, s!("bw_copy_planes")))
+            .map(|(new, copy)| (std::mem::transmute::<_, Create>(new), std::mem::transmute::<_, CopyPlanes>(copy)))
+    } else { None };
+    let mut buffers: Vec<Arc<Slot>> = Vec::with_capacity(3);
     let mut slots: Vec<(ID3D12Resource, Arc<Surface>)> = Vec::with_capacity(3);
     let mut playback = Playback::new();
     let mut seq = 0u64;
@@ -122,7 +133,32 @@ pub(crate) unsafe fn decode(
             continue;
         }
         let (width, height) = (info.width, info.height);
-        let mut frame = if info.gpu != 0 {
+        let mut vk_slot = None;
+        if let Some((alloc, copy)) = create {
+            if buffers.first().is_some_and(|b| b.size() != (width, height)) {
+                buffers.clear();
+            }
+            let index = buffers.iter_mut().position(|b| Arc::get_mut(b).is_some())
+                .unwrap_or(buffers.len());
+            if index == 3 { continue; }
+            if index == buffers.len() {
+                if let Some(b) = Slot::new(device, render_queue, alloc, native.handle, width, height) {
+                    buffers.push(Arc::new(b));
+                }
+            }
+            if let Some(slot) = buffers.get(index) {
+                if slot.copy_from(copy, native.handle) {
+                    vk_slot = Some(Arc::clone(slot));
+                }
+            }
+            if vk_slot.is_none() {
+                create = None;
+                eprintln!("Video: shared planes failed, switching to CPU readback");
+            }
+        }
+        let mut frame = if vk_slot.is_some() {
+            VideoFrame {width, height, vk_slot, surface: None, nv12: Vec::new(), seq: 0, pts_sec: 0.0}
+        } else if backend == wgpu::Backend::Dx12 && info.gpu != 0 {
             let Some(index) = writable_slot(&mut slots, width, height) else { continue };
             let mut dst = slots.get(index).map_or(null_mut(), |(tex, _)| tex.as_raw());
             if (native.copy)(native.handle, &mut dst, null_mut()) == 0 {
@@ -135,7 +171,7 @@ pub(crate) unsafe fn decode(
                 slots.push((tex, surface));
             }
             VideoFrame {
-                width, height, surface: Some(Arc::clone(&slots[index].1)),
+                width, height, vk_slot: None, surface: Some(Arc::clone(&slots[index].1)),
                 nv12: Vec::new(), seq: 0, pts_sec: 0.0,
             }
         } else {
@@ -146,7 +182,8 @@ pub(crate) unsafe fn decode(
             frame
         };
         if seq == 0 {
-            let path = if info.gpu != 0 { "GPU copy" } else { "CPU readback" };
+            let path = if frame.vk_slot.is_some() { "D3D12 to Vulkan direct GPU planes" }
+                else if frame.surface.is_some() { "GPU copy" } else { "CPU readback" };
             eprintln!("Video: {decoder:?} hardware frame {width}x{height}, {path}");
         }
         seq = seq.wrapping_add(1);

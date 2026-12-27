@@ -6,6 +6,7 @@ mod ffmpeg;
 mod interop;
 mod renderer;
 mod video;
+mod vk_transfer;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -383,6 +384,7 @@ fn main() {
         video_path,
         Arc::clone(&video_shared),
         renderer.device.clone(),
+        renderer.queue.clone(),
         renderer.adapter_info.clone(),
         cfg_watcher.cfg.video_decoder,
     );

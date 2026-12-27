@@ -151,7 +151,31 @@ int bw_read(BwDecoder* d, BwFrame* out) {
     return 1;
 }
 
-static bool copy_d3d12(BwDecoder& d, ID3D12Resource* dst) {
+
+int bw_create_plane(BwDecoder* d, UINT width, UINT height, UINT plane,
+                    ID3D12Resource** resource, HANDLE* handle) {
+    if (d->format != AV_PIX_FMT_D3D12 || !d->device || plane > 1) return 0;
+    if (!d->queue) {
+        D3D12_COMMAND_QUEUE_DESC queue = {};
+        if (FAILED(d->device->CreateCommandQueue(&queue, IID_PPV_ARGS(&d->queue)))) return 0;
+    }
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+    ComPtr<ID3D12Resource> r;
+    if (FAILED(d->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r))) ||
+        FAILED(d->device->CreateSharedHandle(r.Get(), nullptr, GENERIC_ALL, nullptr, handle)))
+        return 0;
+    *resource = r.Detach();
+    return 1;
+}
+
+static bool copy_d3d12(BwDecoder& d, ID3D12Resource* dst, ID3D12Resource* uv = nullptr) {
     auto src = reinterpret_cast<AVD3D12VAFrame*>(d.frame->data[0]);
     auto desc = src->texture->GetDesc();
     if (desc.Format != DXGI_FORMAT_NV12) return false;
@@ -166,24 +190,31 @@ static bool copy_d3d12(BwDecoder& d, ID3D12Resource* dst) {
     }
 
     // The decoder returns both planes to COMMON. Transition only this array slice.
-    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    D3D12_RESOURCE_BARRIER barriers[4] = {};
+    const UINT count = uv ? 4 : 3;
     for (UINT i = 0; i < 2; ++i) {
         barriers[i].Transition = {src->texture, src->subresource_index + i * desc.DepthOrArraySize,
                                   D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
     }
     barriers[2].Transition = {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    d.list->ResourceBarrier(3, barriers);
+    if (uv) {
+        barriers[3] = barriers[2];
+        barriers[3].Transition.pResource = uv;
+    }
+    d.list->ResourceBarrier(count, barriers);
     for (UINT i = 0; i < 2; ++i) {
         D3D12_TEXTURE_COPY_LOCATION from = {src->texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         D3D12_TEXTURE_COPY_LOCATION to = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         from.SubresourceIndex = barriers[i].Transition.Subresource;
-        to.SubresourceIndex = i;
+        if (uv && i) to.pResource = uv;
+        to.SubresourceIndex = uv ? 0 : i;
         D3D12_BOX region = {0, 0, 0, UINT(d.frame->width) >> i, UINT(d.frame->height) >> i, 1};
         d.list->CopyTextureRegion(&to, 0, 0, 0, &from, &region);
     }
-    for (auto& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-    d.list->ResourceBarrier(3, barriers);
+    for (UINT i = 0; i < count; ++i)
+        std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+    d.list->ResourceBarrier(count, barriers);
     if (FAILED(d.list->Close()) ||
         FAILED(d.queue->Wait(src->sync_ctx.fence, src->sync_ctx.fence_value))) return false;
     ID3D12CommandList* lists[] = {d.list.Get()};
@@ -192,6 +223,10 @@ static bool copy_d3d12(BwDecoder& d, ID3D12Resource* dst) {
     // The decoder thread waits here. No pixel data is mapped or read back.
     return SUCCEEDED(d.queue->Signal(d.fence.Get(), ++d.serial)) &&
            SUCCEEDED(d.fence->SetEventOnCompletion(d.serial, nullptr));
+}
+
+int bw_copy_planes(BwDecoder* d, ID3D12Resource* y, ID3D12Resource* uv) {
+    return d->queue && y && uv && copy_d3d12(*d, y, uv);
 }
 
 static bool copy_cpu(BwDecoder& d, uint8_t* dst) {
@@ -208,7 +243,7 @@ static bool copy_cpu(BwDecoder& d, uint8_t* dst) {
 }
 
 int bw_copy(BwDecoder* d, ID3D12Resource** dst, uint8_t* nv12) {
-    if (!d->queue) return copy_cpu(*d, nv12);
+    if (!dst || !d->queue) return nv12 && copy_cpu(*d, nv12);
     ComPtr<ID3D12Resource> target = *dst;
     if (!target) {
         D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};

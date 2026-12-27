@@ -7,7 +7,8 @@ video_path = "bg_4k.webm"
 mask_path = "vfx_masks.png"
 
 gpu_preference = "auto"       # auto, integrated or discrete
-video_interop = "auto"        # auto or off (DX12 NV12 sharing)
+video_interop = "auto"        # auto or off (GPU frame sharing)
+prefer_vulkan = false        # Try Vulkan presentation before DX12 (restart required).
 video_decoder = "auto"        # auto, d3d12va or vulkan
 
 # Desktop on AC / battery, then desktop without focus.

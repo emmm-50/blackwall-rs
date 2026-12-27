@@ -250,11 +250,12 @@ impl SimulationState {
 pub type Bindings = (wgpu::BindGroup, [wgpu::BindGroup; 2], [wgpu::BindGroup; 2]);
 
 pub struct Renderer {
+    current_vk: Option<Arc<crate::vk_transfer::Slot>>,
     current_surface: Option<Arc<Surface>>,
     surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
     pub adapter_info: wgpu::AdapterInfo,
-    queue: wgpu::Queue,
+    pub queue: wgpu::Queue,
     surface_cfg: wgpu::SurfaceConfiguration,
 
     sampler: wgpu::Sampler,
@@ -298,7 +299,9 @@ fn open_gpu(
     use wgpu::{Backends, DeviceType, Features};
     let enabled = Backends::from_env().unwrap_or(Backends::DX12 | Backends::VULKAN);
     // Avoid loading the Vulkan driver on a successful DX12 startup.
-    for backends in [Backends::DX12, Backends::VULKAN] {
+    let mut order = [Backends::DX12, Backends::VULKAN];
+    if cfg.prefer_vulkan { order.reverse(); }
+    for backends in order {
         if !enabled.contains(backends) {
             continue;
         }
@@ -345,6 +348,12 @@ fn open_gpu(
                 && adapter.features().contains(nv12)
             {
                 request(nv12).or_else(|_| request(Features::empty()))
+            } else if backends == Backends::VULKAN
+                && cfg.video_decoder == crate::config::VideoDecoder::D3d12va
+                && cfg.video_interop == VideoInterop::Auto
+                && adapter.features().contains(Features::VULKAN_EXTERNAL_MEMORY_WIN32)
+            {
+                request(Features::VULKAN_EXTERNAL_MEMORY_WIN32).or_else(|_| request(Features::empty()))
             } else {
                 request(Features::empty())
             };
@@ -505,6 +514,7 @@ impl Renderer {
         );
 
         Self {
+            current_vk: None,
             current_surface: None,
             adapter_info: adapter.get_info(),
             surface,
@@ -548,6 +558,23 @@ impl Renderer {
     }
 
     fn upload_video_frame(&mut self, frame: &VideoFrame) {
+        let previous_vk = self.current_vk.take();
+        let was_vk = previous_vk.is_some();
+        if let Some(old) = previous_vk {
+            old.release(&self.device, &self.queue);
+        }
+        if let Some(slot) = &frame.vk_slot {
+            slot.acquire(&self.device, &self.queue);
+            let bindings = slot.bindings.get_or_init(|| {
+                let [y, uv] = slot.views();
+                build_bind_groups(&self.device, &self.copy_bgl, &self.motion_bgl, &self.main_bgl,
+                    &y, &uv, &self.mask_view, &self.prev_view, &self.mom_view, &self.sampler,
+                    &self.copy_ubuf, &self.motion_ubuf, &self.main_ubuf)
+            });
+            (self.copy_bg, self.motion_bg, self.main_bg) = bindings.clone();
+            self.current_vk = Some(Arc::clone(slot));
+            return;
+        }
         if let Some(surface) = &frame.surface {
             let bindings = surface.bindings.get_or_init(|| {
                 let view = |aspect, format| surface.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -563,7 +590,7 @@ impl Renderer {
             self.current_surface = Some(Arc::clone(surface));
             return;
         }
-        if self.current_surface.take().is_some() || self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
+        if self.current_surface.take().is_some() || was_vk || self.vid_textures.width != frame.width || self.vid_textures.height != frame.height {
             self.vid_textures =
                 create_video_textures(&self.device, &self.queue, frame.width, frame.height);
             let (c_bg, m_bg, main_bg) = build_bind_groups(
@@ -754,6 +781,18 @@ impl Renderer {
             self.sim.wave_bins[0] = (idle_pulse + bass_inject).min(1.25);
         }
 
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.surface_cfg);
+                return false;
+            }
+            Err(_) => return false,
+        };
+        let out_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
         // Check if a new decoded video frame arrived
         let new_frame = video_shared
             .latest
@@ -787,18 +826,6 @@ impl Renderer {
                 self.has_prev_frame = 0.0;
             }
         }
-
-        let output = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.surface_cfg);
-                return false;
-            }
-            Err(_) => return false,
-        };
-        let out_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut encoder = self
             .device

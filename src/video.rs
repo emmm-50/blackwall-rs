@@ -29,6 +29,7 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub nv12: Vec<u8>,
+    pub vk_slot: Option<Arc<crate::vk_transfer::Slot>>,
     pub surface: Option<Arc<Surface>>,
     pub pts_sec: f64,
     pub seq: u64,
@@ -61,7 +62,7 @@ impl VideoShared {
     }
 
     pub fn recycle_frame(&self, frame: VideoFrame) {
-        if frame.surface.is_some() { return; }
+        if frame.surface.is_some() || frame.vk_slot.is_some() { return; }
         if let Ok(mut g) = self.recycle.lock() {
             *g = Some(frame);
         }
@@ -73,7 +74,7 @@ impl VideoShared {
             .map(|frame| frame.nv12)
             .filter(|data| data.len() == len)
             .unwrap_or_else(|| vec![0; len]);
-        VideoFrame { width, height, nv12, surface: None, pts_sec: 0.0, seq: 0 }
+        VideoFrame { width, height, nv12, vk_slot: None, surface: None, pts_sec: 0.0, seq: 0 }
     }
 
     pub(crate) fn publish(&self, frame: VideoFrame) {
@@ -143,13 +144,14 @@ pub fn spawn_video_thread(
     video_path: PathBuf,
     shared: Arc<VideoShared>,
     device: wgpu::Device,
+    queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
     decoder: VideoDecoder,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("video-decoder".into())
         .spawn(move || {
-            if let Err(error) = decode_loop(&video_path, &shared, &device, adapter_info.backend, decoder) {
+            if let Err(error) = decode_loop(&video_path, &shared, &device, &queue, adapter_info.backend, decoder) {
                 eprintln!("Video: decoder stopped: {error}");
             }
         })
@@ -186,6 +188,7 @@ fn decode_loop(
     video_path: &Path,
     shared: &VideoShared,
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     backend: wgpu::Backend,
     decoder: VideoDecoder,
 ) -> windows::core::Result<()> {
@@ -195,7 +198,7 @@ fn decode_loop(
             && device.features().contains(wgpu::Features::TEXTURE_FORMAT_NV12);
         let luid = adapter_luid(device, backend);
         let finished = decoder != VideoDecoder::Auto && luid.is_some_and(|id| {
-            crate::ffmpeg::decode(video_path, shared, device, backend, decoder, id, interop).is_ok()
+            crate::ffmpeg::decode(video_path, shared, device, queue, backend, decoder, id, interop).is_ok()
         });
         let res = if finished {
             Ok(())
@@ -327,7 +330,7 @@ unsafe fn decode_mf(
                     }
                     seq = seq.wrapping_add(1);
                     shared.publish(VideoFrame {
-                        width, height, pts_sec, seq, surface: Some(surface), nv12: Vec::new(),
+                        width, height, pts_sec, seq, vk_slot: None, surface: Some(surface), nv12: Vec::new(),
                     });
                     continue;
                 }
