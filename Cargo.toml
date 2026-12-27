@@ -6,11 +6,16 @@ license = "GPL-3.0-only"
 description = "Native Windows port of a WebGL 2 wallpaper using Rust, wgpu and Media Foundation"
 repository = "https://github.com/emmm-50/blackwall-rs"
 
+[features]
+default = ["wgpu-backend"]
+wgpu-backend = ["dep:wgpu", "dep:ash", "dep:pollster", "dep:raw-window-handle"]
+
 [dependencies]
-ash = "0.38"
-wgpu = "24"
-raw-window-handle = "0.6"
-pollster = "0.4"
+ash = { version = "0.38", optional = true }
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
+wgpu = { version = "24", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }

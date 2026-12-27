@@ -12,7 +12,7 @@ using Microsoft::WRL::ComPtr;
 
 // DXGI and Vulkan enumeration order can differ. Resolve the renderer's LUID
 // to FFmpeg's UUID selector without creating a logical device on another GPU.
-static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid, char* uuid) {
+static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid, char* uuid, uint32_t gpu, LUID* selected) {
     auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get(inst, "vkEnumeratePhysicalDevices"));
     auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get(inst, "vkGetPhysicalDeviceProperties2"));
     uint32_t n = 0;
@@ -23,6 +23,24 @@ static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid,
         VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
         VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
         props(dev, &p);
+        if (selected) {
+            if (!id.deviceLUIDValid || p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+                (gpu == 1 && p.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ||
+                (gpu == 2 && p.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)) continue;
+            auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+                get(inst, "vkEnumerateDeviceExtensionProperties"));
+            uint32_t count = 0;
+            if (!extensions || extensions(dev, nullptr, &count, nullptr) != VK_SUCCESS) continue;
+            std::vector<VkExtensionProperties> list(count);
+            if (extensions(dev, nullptr, &count, list.data()) != VK_SUCCESS) continue;
+            for (const auto& ext : list) {
+                if (!std::strcmp(ext.extensionName, "VK_KHR_video_decode_vp9")) {
+                    std::memcpy(selected, id.deviceLUID, sizeof(*selected));
+                    return true;
+                }
+            }
+            continue;
+        }
         if (id.deviceLUIDValid && !std::memcmp(id.deviceLUID, &luid, sizeof(luid))) {
             av_uuid_unparse(id.deviceUUID, uuid);
             return true;
@@ -31,9 +49,9 @@ static bool find_uuid(PFN_vkGetInstanceProcAddr get, VkInstance inst, LUID luid,
     return false;
 }
 
-AVBufferRef* bw_vk_device(LUID luid) {
+static bool select_gpu(LUID luid, char* uuid, uint32_t gpu, LUID* selected) {
     HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return nullptr;
+    if (!lib) return false;
     auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
     auto create = get ? reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance")) : nullptr;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -41,18 +59,35 @@ AVBufferRef* bw_vk_device(LUID luid) {
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
     VkInstance inst{};
-    char uuid[37]{};
+
     bool found = false;
     if (create && create(&info, nullptr, &inst) == VK_SUCCESS) {
-        found = find_uuid(get, inst, luid, uuid);
+        found = find_uuid(get, inst, luid, uuid, gpu, selected);
         reinterpret_cast<PFN_vkDestroyInstance>(get(inst, "vkDestroyInstance"))(inst, nullptr);
     }
     FreeLibrary(lib);
+    return found;
+}
+
+bool bw_vk_adapter(uint32_t gpu, LUID* out) {
+    return select_gpu({}, nullptr, gpu, out);
+}
+
+AVBufferRef* bw_vk_device(LUID luid, bool present) {
+    char uuid[37]{};
+    if (!select_gpu(luid, uuid, 0, nullptr)) return nullptr;
     AVBufferRef* ref = nullptr;
-    if (found) av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_VULKAN, uuid, nullptr, 0);
+    AVDictionary* options = nullptr;
+    if (present) {
+        av_dict_set(&options, "instance_extensions", "VK_KHR_surface+VK_KHR_win32_surface", 0);
+        av_dict_set(&options, "device_extensions", "VK_KHR_swapchain+VK_KHR_push_descriptor", 0);
+    }
+    av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_VULKAN, uuid, options, 0);
+    av_dict_free(&options);
     return ref;
 }
 
+#ifndef BW_DIRECT_ONLY
 // Load only from FFmpeg's logical device. The wallpaper remains usable without
 // a Vulkan loader or Win32 external-memory support.
 #define VK_CALLS(X) \
@@ -307,3 +342,4 @@ bool bw_vk_copy(BwVkTransfer* t, AVFrame* frame, ID3D12Device* d12,
     }
     return false;
 }
+#endif

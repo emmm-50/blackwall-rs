@@ -52,6 +52,8 @@ $bin = '.\target\x86_64-pc-windows-gnullvm\release'
 
 </details>
 
+具备 VP9 硬解与对应 Vulkan 呈现能力的 Windows 机器也可构建[纯 Vulkan Video 版本](native/README.md#纯-vulkan-video-vp9解码图像直接呈现)，直接采样解码图像，无 D3D12 待命。
+
 ## 运行模式
 
 | 启动参数 | 用途 |

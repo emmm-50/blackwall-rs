@@ -62,3 +62,20 @@ Get-Content "$bin\video.log"
 ## 第三方许可
 
 此处使用的 BtbN shared 构建随附 GNU LGPL v3 许可。本项目动态链接其 FFmpeg 库。仓库未附 FFmpeg 运行库、开发包、Vulkan 头文件或媒体素材。再分发时请核对实际构建的许可文件和 [FFmpeg 法律说明](https://ffmpeg.org/legal.html)，保留相关声明并履行对应的源代码提供义务。
+
+## 纯 Vulkan Video VP9：解码图像直接呈现
+
+仅在 Windows、Vulkan Video VP9 硬解及相应采样/交换链能力可用时选择本路径。它不经 D3D12 或 wgpu 导入：FFmpeg 产生的 NV12 VkImage 直接创建 Y/UV 视图，着色与呈现和解码使用同一 Vulkan 逻辑设备。参考帧生命周期和跨队列访问仍需 Vulkan 信号量；不是 GPU 无访存。全屏暂停时不推进解码。此专用构建无自动 D3D12 后备；请保留原先可用的独立版本以便手动回滚。
+
+以下是在仓库根目录使用 LLVM-MinGW 的构建步骤。先按上文设置匹配的 Rust 目标/链接器，再将同版本 FFmpeg 与 Vulkan 头文件、导入库放到本机。以实际安装目录设置 FF、VK_HEADERS、LLVM_MINGW 环境变量。
+
+    cargo build --release --locked --target x86_64-pc-windows-gnullvm --no-default-features
+    $bin = '.\target\x86_64-pc-windows-gnullvm\release'
+    $ff = $env:FF
+    $inc = Join-Path $env:VK_HEADERS 'include'
+    $cc = Join-Path $env:LLVM_MINGW 'bin\x86_64-w64-mingw32-clang++.exe'
+    & $cc -std=c++17 -O2 -shared -static -DBW_VULKAN -DBW_DIRECT_ONLY "-I$ff\include" "-I$inc" native\video.cpp native\vulkan.cpp native\present.cpp "-L$ff\lib" -lavformat -lavcodec -lavutil -o "$bin\blackwall-vulkan.dll"
+    if ($LASTEXITCODE) { throw 'Vulkan DLL build failed' }
+    Copy-Item "$ff\bin\avformat-63.dll","$ff\bin\avcodec-63.dll","$ff\bin\avutil-61.dll","$ff\bin\swresample-7.dll" $bin
+
+在该输出目录放置已有授权的素材、遮罩、配置及适用的许可说明。配置的 video_decoder 可写为 "vulkan_direct"，建议保留原有桌面前后台帧率。专用构建只启动 blackwall-vulkan.dll，不需要 blackwall-video.dll。若设备不满足要求，初始化失败，不会自动切换其他解码器。使用 --standalone 在桌面运行；不要同时长期运行另一个壁纸实例。

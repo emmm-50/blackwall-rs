@@ -66,7 +66,7 @@ impl Decoder {
         let kind = match decoder {
             VideoDecoder::D3d12va => 1,
             VideoDecoder::Vulkan => 2,
-            VideoDecoder::Auto => return None,
+            VideoDecoder::Auto | VideoDecoder::VulkanDirect => return None,
         };
         let path = CString::new(path.to_str()?).ok()?;
         let dll = std::env::current_exe().ok()?.with_file_name("blackwall-video.dll");

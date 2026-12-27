@@ -74,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "naga",
  "png",
  "pollster",
  "raw-window-handle",

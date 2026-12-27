@@ -30,12 +30,12 @@ struct BwDecoder {
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
     uint64_t serial = 0;
-#ifdef BW_VULKAN
+#if defined(BW_VULKAN) && !defined(BW_DIRECT_ONLY)
     BwVkTransfer* vk = nullptr;
 #endif
 
     ~BwDecoder() {
-#ifdef BW_VULKAN
+#if defined(BW_VULKAN) && !defined(BW_DIRECT_ONLY)
         if (vk) bw_vk_free(vk);
 #endif
         av_frame_free(&frame);
@@ -53,6 +53,7 @@ static AVPixelFormat hardware_format(AVCodecContext* codec, const AVPixelFormat*
     return AV_PIX_FMT_NONE;
 }
 
+#ifndef BW_DIRECT_ONLY
 static AVBufferRef* d3d12_device(BwDecoder& d, LUID luid) {
     // A Vulkan renderer has no D3D12 device to lend. Match the exact adapter.
     if (!d.device) {
@@ -73,6 +74,7 @@ static AVBufferRef* d3d12_device(BwDecoder& d, LUID luid) {
     return ref;
 }
 
+#endif
 BwDecoder* bw_open(const char* path, int kind, LUID luid,
                    ID3D12Device* device, ID3D12CommandQueue* queue) {
     auto d = std::make_unique<BwDecoder>();
@@ -89,18 +91,26 @@ BwDecoder* bw_open(const char* path, int kind, LUID luid,
     d->codec = avcodec_alloc_context3(decoder);
     if (!d->codec || avcodec_parameters_to_context(d->codec, stream->codecpar) < 0)
         return nullptr;
+#ifndef BW_DIRECT_ONLY
     d->device = device;
     d->queue = queue;
     if (kind == 1) {
         d->format = AV_PIX_FMT_D3D12;
         d->codec->hw_device_ctx = d3d12_device(*d, luid);
     }
+#endif
 #ifdef BW_VULKAN
+    if (kind == 3 && decoder->id == AV_CODEC_ID_VP9) {
+        d->format = AV_PIX_FMT_VULKAN;
+        d->codec->hw_device_ctx = bw_vk_device(luid, true);
+    }
+#ifndef BW_DIRECT_ONLY
     if (kind == 2) {
         d->format = AV_PIX_FMT_VULKAN;
         d->codec->hw_device_ctx = bw_vk_device(luid);
         if (queue && !(d->vk = bw_vk_new())) d->queue.Reset();
     }
+#endif
 #endif
     if (!d->codec->hw_device_ctx) return nullptr;
     d->codec->opaque = d.get();
@@ -152,6 +162,7 @@ int bw_read(BwDecoder* d, BwFrame* out) {
 }
 
 
+#ifndef BW_DIRECT_ONLY
 int bw_create_plane(BwDecoder* d, UINT width, UINT height, UINT plane,
                     ID3D12Resource** resource, HANDLE* handle) {
     if (d->format != AV_PIX_FMT_D3D12 || !d->device || plane > 1) return 0;
@@ -267,6 +278,9 @@ int bw_copy(BwDecoder* d, ID3D12Resource** dst, uint8_t* nv12) {
     if (ok && !*dst) *dst = target.Detach();
     return ok;
 }
+
+#endif
+AVFrame* bw_frame(BwDecoder* d) { return d->frame; }
 
 void bw_close(BwDecoder* d) {
     delete d;

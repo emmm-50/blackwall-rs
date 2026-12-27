@@ -2,10 +2,17 @@
 
 mod audio;
 mod config;
+#[cfg(feature = "wgpu-backend")]
 mod ffmpeg;
+#[cfg(feature = "wgpu-backend")]
 mod interop;
+#[cfg(feature = "wgpu-backend")]
 mod renderer;
+mod direct;
+mod simulation;
+#[cfg(feature = "wgpu-backend")]
 mod video;
+#[cfg(feature = "wgpu-backend")]
 mod vk_transfer;
 
 use std::cell::Cell;
@@ -41,7 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use audio::{spawn_audio_thread, AudioLevels};
 use config::{resolve_asset, ConfigWatcher};
+#[cfg(feature = "wgpu-backend")]
 use renderer::Renderer;
+#[cfg(feature = "wgpu-backend")]
 use video::{spawn_video_thread, VideoShared};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,16 +387,23 @@ fn main() {
 
     let (hwnd, cw, ch) = create_native_window(mode);
 
-    let mut renderer = Renderer::new(hwnd, cw, ch, &mask_path, &cfg_watcher.cfg);
+    let mut size = (cw,ch);
+    let pure = !cfg!(feature = "wgpu-backend") ||
+        cfg_watcher.cfg.video_decoder == config::VideoDecoder::VulkanDirect;
+    let mut direct = if pure {
+        let Some(p) = direct::Player::open(hwnd,&video_path,&mask_path,&cfg_watcher.cfg) else {
+            eprintln!("Cannot initialize the direct Vulkan Video player");
+            return;
+        };
+        Some(p)
+    } else { None };
+    #[cfg(feature = "wgpu-backend")]
     let video_shared = Arc::new(VideoShared::new());
-    let video = spawn_video_thread(
-        video_path,
-        Arc::clone(&video_shared),
-        renderer.device.clone(),
-        renderer.queue.clone(),
-        renderer.adapter_info.clone(),
-        cfg_watcher.cfg.video_decoder,
-    );
+    #[cfg(feature = "wgpu-backend")]
+    let mut renderer = (!pure).then(|| Renderer::new(hwnd,cw,ch,&mask_path,&cfg_watcher.cfg));
+    #[cfg(feature = "wgpu-backend")]
+    let video = renderer.as_ref().map(|r| spawn_video_thread(video_path.clone(), Arc::clone(&video_shared),
+        r.device.clone(), r.queue.clone(), r.adapter_info.clone(), cfg_watcher.cfg.video_decoder));
 
     let audio_levels = Arc::new(AudioLevels::new());
     let audio_paused = Arc::new(AtomicBool::new(true));
@@ -424,7 +440,7 @@ fn main() {
 
         // Handle resize (including when Wallpaper Engine reparents & resizes our HWND)
         if let Some((rw, rh)) = PENDING_RESIZE.with(|c| c.take()) {
-            renderer.resize(rw, rh);
+            size = (rw, rh);
         } else {
             // Poll client rect in case SetWindowPos resized without WM_SIZE delivery
             unsafe {
@@ -433,7 +449,7 @@ fn main() {
                     let rw = (cr.right - cr.left).max(0) as u32;
                     let rh = (cr.bottom - cr.top).max(0) as u32;
                     if rw > 0 && rh > 0 {
-                        renderer.resize(rw, rh);
+                        size = (rw, rh);
                     }
                 }
             }
@@ -444,7 +460,11 @@ fn main() {
         match vk {
             0x1B => break, // VK_ESCAPE
             0x56 => cfg_watcher.cfg.vfx_master = !cfg_watcher.cfg.vfx_master, // 'V'
-            0x53 => renderer.sim.trigger_sandevistan(), // 'S'
+            0x53 => {
+                if let Some(p) = &mut direct { p.sim.trigger_sandevistan(); }
+                #[cfg(feature = "wgpu-backend")]
+                if let Some(r) = &mut renderer { r.sim.trigger_sandevistan(); }
+            } // 'S'
             0x4D => {
                 // 'M'
                 cfg_watcher.cfg.motion_turbulence =
@@ -482,8 +502,9 @@ fn main() {
         };
 
         let paused = manual_pause || auto_paused;
+        #[cfg(feature = "wgpu-backend")]
         if video_shared.paused.swap(paused, Ordering::AcqRel) && !paused {
-            video.thread().unpark();
+            if let Some(v) = &video { v.thread().unpark(); }
         }
         let analyze_audio = cfg.audio_reactive && (plugged_in || cfg.audio_on_battery) && !paused;
         if audio_paused.swap(!analyze_audio, Ordering::AcqRel) && analyze_audio {
@@ -511,6 +532,7 @@ fn main() {
             ForegroundState::Desktop => desktop_cap,
             _ => cfg.fps_background.min(desktop_cap),
         }.clamp(10, 240);
+        #[cfg(feature = "wgpu-backend")]
         video_shared.output_fps.store(target_fps, Ordering::Relaxed);
 
         let dt = (now - last_frame_time).as_secs_f32();
@@ -522,14 +544,25 @@ fn main() {
         } else {
             (0.0, 0.0, 0.0)
         };
-        if renderer.render(
-            dt,
-            cfg,
-            mx,
-            my,
-            raw_audio,
-            &video_shared,
-        ) {
+        let drawn = if let Some(p) = &mut direct {
+            if !p.render(dt, cfg, mx, my, raw_audio, size) {
+                eprintln!("Reopening the Vulkan swapchain and decoder");
+                drop(direct.take());
+                direct = direct::Player::open(hwnd,&video_path,&mask_path,cfg);
+                if direct.is_none() { break; }
+                false
+            } else { true }
+        } else {
+            #[cfg(feature = "wgpu-backend")]
+            {
+                let r = renderer.as_mut().unwrap();
+                r.resize(size.0,size.1);
+                r.render(dt,cfg,mx,my,raw_audio,&video_shared)
+            }
+            #[cfg(not(feature = "wgpu-backend"))]
+            unreachable!()
+        };
+        if drawn {
             rendered_video_frames = rendered_video_frames.saturating_add(1);
         }
 
@@ -537,9 +570,10 @@ fn main() {
         next_deadline = (next_deadline + interval).max(Instant::now());
     }
 
+    #[cfg(feature = "wgpu-backend")]
     video_shared.stop.store(true, Ordering::Release);
     audio_stop.store(true, Ordering::Release);
-    video.thread().unpark();
     audio.thread().unpark();
-    let _ = video.join();
+    #[cfg(feature = "wgpu-backend")]
+    if let Some(v) = video { v.thread().unpark(); let _ = v.join(); }
 }

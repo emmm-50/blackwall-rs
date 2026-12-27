@@ -24,6 +24,8 @@ pub enum VideoDecoder {
     Auto,
     D3d12va,
     Vulkan,
+    #[serde(rename = "vulkan_direct")]
+    VulkanDirect,
 }
 
 #[derive(Debug, Clone, Deserialize)]
